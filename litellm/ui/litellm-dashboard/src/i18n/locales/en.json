@@ -1070,7 +1070,10 @@
       "toasts": {
         "loadFailed": "Failed to load agent information",
         "updated": "Agent updated successfully",
-        "updateFailed": "Failed to update agent"
+        "updateFailed": "Failed to update agent",
+        "proposed": "Change proposed. An admin will review it before it goes live.",
+        "noProposalChanges": "Nothing changed, so there is nothing to propose",
+        "proposeFailed": "Failed to propose the change"
       },
       "notFound": "Agent not found",
       "backToList": "Back to Agents List",
@@ -1149,6 +1152,9 @@
         },
         "cancel": "Cancel",
         "save": "Save Changes",
+        "propose": "Propose Changes",
+        "proposeHint": "Changes you save here go to an admin for review. Identity, rate limits, access groups, MCP permissions, and the kill switch are changed by an admin.",
+        "proposeHintProvider": "Changes you save here go to an admin for review. Identity, rate limits, access groups, MCP permissions, the kill switch, and the connection and cost settings of a {{type}} agent are changed by an admin.",
         "editHint": "Click \"Edit Settings\" to modify agent configuration."
       }
     },

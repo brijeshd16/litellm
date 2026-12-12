@@ -4,9 +4,10 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, TypeAlias, cast  # noqa: TID251  # a card validated as AgentCard loses its merged keys
 
 from fastapi import HTTPException
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import (
     AGENT_INCLUDE,
@@ -33,6 +34,7 @@ from litellm.proxy.change_requests.agent_config import (
 )
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig, ToDeploy
 from litellm.proxy.change_requests.versions import Version
+from litellm.proxy.common_utils.json_merge_patch import apply_json_merge_patch
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import ResourceVersionRepository
 from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
@@ -45,6 +47,17 @@ _MOVED_WITH_HIDDEN_VALUES: Final = (
 )
 _AGENT_CARD: Final = TypeAdapter(AgentCard)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+
+
+class _ParamPatch(BaseModel):
+    """Settings edits only. A null removes the corresponding stored parameter."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, frozen=True)
+    model: str | None = None
+    make_public: bool | None = None
+    cost_per_query: float | None = None
+    input_cost_per_token: float | None = None
+    output_cost_per_token: float | None = None
 
 
 class AgentResource:
@@ -86,7 +99,12 @@ class AgentResource:
             if live is None
             else self.redact(agent_id, live.config, is_admin=False, request_base_url=request_base_url)
         )
-        proposed: Final = _without_echoes(change, live_config, shown)
+        params_patch: Final = _merged_param_patch(change, live_config)
+        if isinstance(params_patch, Refusal):
+            return params_patch
+        proposed: Final = _proposed_fields(change, live_config, shown)
+        if isinstance(proposed, Refusal):
+            return proposed
         card: Final = _merged_card(proposed, agent_id, live_config, _card_url(shown), request_base_url)
         if isinstance(card, Refusal):
             return card
@@ -104,9 +122,11 @@ class AgentResource:
                 )
             }
         )
-        config: Final = await asyncio.to_thread(apply_change, live_config, {**proposed, **card, **restored})
+        edits: Final = {**proposed, **card, **restored, **params_patch}
+        config: Final = await asyncio.to_thread(apply_change, live_config, edits)
         if isinstance(config, Refusal) or live is None:
             return config
+        # Only the original input counts as resubmitting credentials, never the merged parameters.
         sent: Final = _exact(_call_leaves(proposed))
         kept: Final = (self._hidden(agent_id, live_config, request_base_url) & _exact(_call_leaves(config))) - sent
         if kept and _call_changed(live_config, config):
@@ -212,10 +232,21 @@ def _patch_request(changes: Mapping[str, JsonValue]) -> PatchAgentRequest:
     return cast("PatchAgentRequest", changes)  # cast-ok: validated when proposed; AgentCard would drop card keys
 
 
-def _without_echoes(
+def _proposed_fields(
     change: Mapping[str, JsonValue], live: SnapshotConfig, shown: SnapshotConfig
-) -> Mapping[str, JsonValue]:
-    return {field: value for field, value in change.items() if not _echoed_field(field, value, live, shown)}
+) -> SnapshotConfig | Refusal:
+    # Older proxies replace the entire card on agent_card_params and reject agent_card_patch.
+    if "agent_card_patch" in change:
+        if live is NEW_AGENT_CONFIG or "agent_card_params" in change:
+            return Refusal(status_code=400, detail="agent_card_patch requires an edit without agent_card_params")
+        patch: Final = change["agent_card_patch"]
+        if not isinstance(patch, dict) or not patch:
+            return Refusal(status_code=400, detail="Invalid agent_card_patch")
+    return {
+        ("agent_card_params" if field == "agent_card_patch" else field): value
+        for field, value in change.items()
+        if field != "litellm_params_patch" and not _echoed_field(field, value, live, shown)
+    }
 
 
 def _echoed_field(field: str, value: JsonValue, live: SnapshotConfig, shown: SnapshotConfig) -> bool:
@@ -232,6 +263,34 @@ def _echoed_field(field: str, value: JsonValue, live: SnapshotConfig, shown: Sna
     return same_json(value, visible) and not same_json(visible, live.get(field))
 
 
+def _merged_param_patch(change: SnapshotConfig, live: SnapshotConfig) -> SnapshotConfig | Refusal:
+    if "litellm_params_patch" not in change:
+        return {}
+    if live is NEW_AGENT_CONFIG or "litellm_params" in change:
+        return Refusal(status_code=400, detail="litellm_params_patch requires an edit without litellm_params")
+    patch: Final = change["litellm_params_patch"]
+    try:
+        _ParamPatch.model_validate(patch)
+    except ValidationError:
+        return Refusal(status_code=400, detail="Invalid litellm_params_patch")
+    merged: Final = apply_json_merge_patch(live.get("litellm_params"), patch)
+    return {"litellm_params": _JSON_OBJECT.validate_python(merged)}
+
+
+def _patch_card(live: JsonValue, edits: JsonValue, shown_url: str | None) -> JsonValue:
+    if not isinstance(live, dict) or not isinstance(edits, dict):
+        return edits
+    # The restricted view can show a gateway URL even on a card with no upstream URL.
+    patch: Final = {
+        key: value for key, value in edits.items() if key != "url" or (value is not None and value != shown_url)
+    }
+    capabilities: Final = live.get("capabilities")
+    toggles: Final = patch.get("capabilities")
+    if isinstance(capabilities, dict) and isinstance(toggles, dict):
+        return {**live, **patch, "capabilities": {**capabilities, **toggles}}
+    return {**live, **patch}
+
+
 def _merged_card(
     change: Mapping[str, JsonValue],
     agent_id: str,
@@ -242,17 +301,8 @@ def _merged_card(
     if "agent_card_params" not in change:
         return {}
     submitted: Final = change["agent_card_params"]
-    # The restricted view adds a gateway URL even when the stored card has no upstream URL.
-    card: Final = (
-        {key: value for key, value in submitted.items() if key != "url"}
-        if isinstance(submitted, dict) and shown_url is not None and submitted.get("url") == shown_url
-        else submitted
-    )
-    live_url: Final = _card_url(live)
     upstream: Final = (
-        {**card, "url": live_url}
-        if isinstance(card, dict) and live_url is not None and card.get("url") is None
-        else card
+        submitted if live is NEW_AGENT_CONFIG else _patch_card(live.get("agent_card_params"), submitted, shown_url)
     )
     try:
         merged: Final = merged_agent_card(
@@ -265,7 +315,21 @@ def _merged_card(
         return Refusal(status_code=400, detail=f"agent_card_params: {e.errors()[0]['msg']}")
     except HTTPException as e:
         return Refusal(status_code=e.status_code, detail=str(e.detail))
-    return {"agent_card_params": _JSON_OBJECT.validate_python(merged)}
+    return {"agent_card_params": _JSON_OBJECT.validate_python(_stored_card(live.get("agent_card_params"), merged))}
+
+
+def _stored_card(live: JsonValue, merged: Mapping[str, object]) -> Mapping[str, object]:
+    previous: Final = live.get("capabilities") if isinstance(live, dict) else None
+    supported: Final = as_str_mapping(merged.get("capabilities"))
+    if not isinstance(previous, dict) or supported is None:
+        return merged
+    # Carry legacy capabilities forward from the writer only. The proxy controls Streaming.
+    legacy: Final = {
+        key: value
+        for key, value in previous.items()
+        if key in {"pushNotifications", "stateTransitionHistory", "extensions"}
+    }
+    return {**merged, "capabilities": {**legacy, **supported}}
 
 
 def _card_url(config: Mapping[str, JsonValue]) -> str | None:

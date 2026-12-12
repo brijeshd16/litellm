@@ -225,10 +225,10 @@ describe("proposalChange", () => {
       litellm_params: { model: "gpt-4" },
     };
 
-    expect(proposalChange(form, live)).toEqual({ litellm_params: { model: "gpt-4o" } });
+    expect(proposalChange(form, live)).toEqual({ litellm_params_patch: { model: "gpt-4o" } });
   });
 
-  it("keeps the live keys the form does not show when it proposes a change to the params", () => {
+  it("leaves the writer to preserve hidden parameters", () => {
     const live = {
       agent_name: "billing-bot",
       agent_card_params: { name: "Billing" },
@@ -236,7 +236,7 @@ describe("proposalChange", () => {
     };
 
     expect(proposalChange(form, live)).toEqual({
-      litellm_params: { model: "gpt-4o", guardrails: ["pii"], api_key: "REDACTED_BY_LITELM" },
+      litellm_params_patch: { model: "gpt-4o" },
     });
   });
 
@@ -256,13 +256,24 @@ describe("proposalChange", () => {
     expect(proposalChange(normalised, live)).toEqual({});
   });
 
-  it("proposes the whole card, with the live keys, when the user edits it", () => {
+  it("sends only the edited card keys so the writer can preserve concurrent edits", () => {
     const live = { agent_card_params: { name: "Billing", securitySchemes: { key: {} }, skills: [{ id: "pay" }] } };
     const edited = { agent_card_params: { name: "Billing", description: "New", skills: [{ id: "pay" }] } };
 
-    expect(proposalChange(edited, live)).toEqual({
-      agent_card_params: { name: "Billing", description: "New", securitySchemes: { key: {} }, skills: [{ id: "pay" }] },
-    });
+    expect(proposalChange(edited, live)).toEqual({ agent_card_patch: { description: "New" } });
+  });
+
+  it("keeps explicit clears and only the edited capability", () => {
+    const live = {
+      agent_card_params: {
+        description: "Bills",
+        skills: [{ id: "pay" }],
+        capabilities: { streaming: true, pushNotifications: true },
+      },
+    };
+    const edited = { agent_card_params: { description: "", skills: [], capabilities: { streaming: false } } };
+
+    expect(proposalChange(edited, live)).toStrictEqual({ agent_card_patch: edited.agent_card_params });
   });
 
   it("sends nothing when the form matches the live agent", () => {

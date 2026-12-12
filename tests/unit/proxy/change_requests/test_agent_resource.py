@@ -43,6 +43,47 @@ RESOURCE: Final = AgentResource(MagicMock())
 
 
 @pytest.mark.asyncio
+@given(cost=st.integers(min_value=0, max_value=10_000))
+async def test_model_edits_keep_the_writer_cost_and_guardrails(cost: int) -> None:
+    params: Final[SnapshotConfig] = {"model": "old", "cost_per_query": cost, "guardrails": ["pii"]}
+    live: Final = LIVE._replace(config={**LIVE.config, "static_headers": {}, "litellm_params": dict(params)})
+    patch: Final[SnapshotConfig] = {"litellm_params_patch": {"model": "new"}}
+    edited: Final = await RESOURCE.validate("agent-1", live, patch, BASE_URL)
+    assert edited == {**live.config, "litellm_params": {**params, "model": "new"}}
+
+
+@pytest.mark.asyncio
+async def test_param_patch_clears_only_nulls_and_full_params_still_replace() -> None:
+    params: Final = {"model": "old", "cost_per_query": 11, "make_public": True, "output_cost_per_token": 1}
+    live: Final = LIVE._replace(config={**LIVE.config, "static_headers": {}, "litellm_params": params})
+    patch: Final[SnapshotConfig] = {
+        "litellm_params_patch": {"model": None, "cost_per_query": None, "make_public": False, "input_cost_per_token": 0}
+    }
+    edited: Final = await RESOURCE.validate("agent-1", live, patch, BASE_URL)
+    assert edited == {
+        **live.config,
+        "litellm_params": {"make_public": False, "input_cost_per_token": 0, "output_cost_per_token": 1},
+    }
+    replaced: Final = await RESOURCE.validate("agent-1", live, {"litellm_params": {"model": "new"}}, BASE_URL)
+    assert replaced == {**live.config, "litellm_params": {"model": "new"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"litellm_params_patch": {"is_public": True}},
+        {"litellm_params_patch": {"api_base": OTHER_HOST}},
+        {"litellm_params_patch": {"cost_per_query": "invalid"}},
+        {"litellm_params_patch": {"model": "new"}, "litellm_params": {}},
+    ],
+)
+async def test_param_edits_reject_unknown_invalid_or_ambiguous_input(change: SnapshotConfig) -> None:
+    refused: Final = await RESOURCE.validate("agent-1", LIVE, change, BASE_URL)
+    assert isinstance(refused, Refusal) and refused.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_a_proposed_card_is_merged_exactly_as_post_v1_agents_merges_it() -> None:
     request: Final[SnapshotConfig] = {"agent_name": "fresh", "agent_card_params": dict(CARD)}
     config: Final = await RESOURCE.validate("new-id", None, request, BASE_URL)
@@ -112,6 +153,7 @@ NEW_HEADERS: Final[SnapshotConfig] = {"static_headers": {"X-Team": "support-v2"}
             }
         },
         {"extra_headers": ["Authorization"]},
+        {"litellm_params_patch": {"model": "new"}, **NEW_HEADERS},
     ],
     ids=(
         "api-base-echoing-the-key",
@@ -121,6 +163,7 @@ NEW_HEADERS: Final[SnapshotConfig] = {"static_headers": {"X-Team": "support-v2"}
         "provider-switch-echoing-the-key",
         "any-new-url-echoing-the-key",
         "forwarding-caller-headers-to-a-kept-key",
+        "model-patch-keeping-the-key",
     ),
 )
 async def test_moving_the_upstream_while_keeping_a_hidden_value_is_refused(change: SnapshotConfig) -> None:
@@ -187,8 +230,91 @@ async def test_a_list_in_litellm_params_is_kept_as_a_list() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["agent_card_patch", "agent_card_params"])
+async def test_card_edits_keep_only_live_legacy_capabilities_and_strip_alternate_interfaces(field: str) -> None:
+    legacy: Final[SnapshotConfig] = {
+        "pushNotifications": True,
+        "stateTransitionHistory": True,
+        "extensions": [{"uri": "https://example.org"}],
+    }
+    card: Final[SnapshotConfig] = {
+        **CARD,
+        "capabilities": {**legacy, "streaming": True},
+        "additionalInterfaces": [{"url": UPSTREAM, "transport": "JSONRPC"}],
+    }
+    live: Final = LIVE._replace(config={**LIVE.config, "agent_card_params": dict(card)})
+    renamed: Final = await RESOURCE.validate("agent-1", live, {"agent_name": "renamed"}, BASE_URL)
+    assert renamed == {**live.config, "agent_name": "renamed"}
+
+    change: Final[SnapshotConfig] = {field: {"description": "Updated"}}
+    edited: Final = await RESOURCE.validate("agent-1", live, change, BASE_URL)
+    supported: Final = {**CARD, "description": "Updated", "capabilities": {"streaming": True}}
+    expected: Final = merged_agent_card(
+        TypeAdapter(AgentCard).validate_python(supported),
+        agent_id="agent-1",
+        request_base_url=BASE_URL,
+        agent_name="support",
+    )
+    assert edited == {
+        **live.config,
+        "agent_card_params": {**expected, "capabilities": {**legacy, "streaming": True}},
+    }
+    toggles: Final[SnapshotConfig] = {"streaming": False, "pushNotifications": False, "extensions": []}
+    disabled: Final = await RESOURCE.validate("agent-1", live, {field: {"capabilities": dict(toggles)}}, BASE_URL)
+    assert isinstance(disabled, dict)
+    stored: Final = disabled["agent_card_params"]
+    assert isinstance(stored, dict) and stored["capabilities"] == legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("field", ["agent_card_patch", "agent_card_params"])
+async def test_sparse_card_edits_keep_the_writer_name_and_unedited_capabilities(streaming: bool, field: str) -> None:
+    card: Final[SnapshotConfig] = {
+        **CARD,
+        "name": "Updated by admin",
+        "description": "Old",
+        "capabilities": {"streaming": True},
+    }
+    live: Final = LIVE._replace(config={**LIVE.config, "agent_card_params": dict(card)})
+    toggles: Final[SnapshotConfig] = {"pushNotifications": False} if streaming else {"streaming": False}
+    change: Final[SnapshotConfig] = {field: {"description": "", "capabilities": dict(toggles)}}
+    edited: Final = await RESOURCE.validate("agent-1", live, change, BASE_URL)
+    assert isinstance(edited, dict)
+    stored: Final = edited["agent_card_params"]
+    assert isinstance(stored, dict)
+    assert (stored["name"], stored["description"], stored["url"]) == ("Updated by admin", "", UPSTREAM)
+    assert stored["capabilities"] == ({"streaming": True} if streaming else {})
+
+
+@pytest.mark.asyncio
+async def test_card_patch_rejects_create_and_conflicting_card_even_when_echoed() -> None:
+    patch: Final[SnapshotConfig] = {"agent_card_patch": {"description": "Updated"}}
+    shown: Final = RESOURCE.redact("agent-1", LIVE.config, is_admin=False, request_base_url=BASE_URL)
+    refused: Final = Refusal(status_code=400, detail="agent_card_patch requires an edit without agent_card_params")
+    assert await RESOURCE.validate("new-id", None, {"agent_name": "fresh", **patch}, BASE_URL) == refused
+    assert await RESOURCE.validate("agent-1", LIVE, {**shown, **patch}, BASE_URL) == refused
+
+
+@pytest.mark.asyncio
+async def test_card_patch_cannot_move_the_live_url_with_hidden_credentials() -> None:
+    assert await RESOURCE.validate("agent-1", LIVE, {"agent_card_patch": {"url": OTHER_HOST}}, BASE_URL) == MOVED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"agent_card_patch": None}, {"agent_card_patch": {}}])
+async def test_card_patch_requires_a_nonempty_object(change: SnapshotConfig) -> None:
+    assert await RESOURCE.validate("agent-1", LIVE, change, BASE_URL) == Refusal(
+        status_code=400, detail="Invalid agent_card_patch"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("url", [None, "http://gateway.example/a2a/agent-1"], ids=("left-out", "as-shown"))
-async def test_a_card_edit_keeps_the_live_url_when_it_is_left_out_or_echoed_as_shown(url: str | None) -> None:
+@pytest.mark.parametrize("field", ["agent_card_patch", "agent_card_params"])
+async def test_a_card_edit_keeps_the_live_url_when_it_is_left_out_or_echoed_as_shown(
+    url: str | None, field: str
+) -> None:
     shown: Final = RESOURCE.redact("agent-1", LIVE.config, is_admin=False, request_base_url=BASE_URL)
     assert isinstance(shown["agent_card_params"], dict)
     assert shown["agent_card_params"]["url"] == "http://gateway.example/a2a/agent-1"
@@ -198,7 +324,7 @@ async def test_a_card_edit_keeps_the_live_url_when_it_is_left_out_or_echoed_as_s
         "protocolVersion": "1.0",
     }
     edited: Final = await RESOURCE.validate(
-        "agent-1", LIVE, {"agent_card_params": dict(card) if url is None else {**card, "url": url}}, BASE_URL
+        "agent-1", LIVE, {field: dict(card) if url is None else {**card, "url": url}}, BASE_URL
     )
     assert isinstance(edited, dict)
     assert isinstance(edited["agent_card_params"], dict)

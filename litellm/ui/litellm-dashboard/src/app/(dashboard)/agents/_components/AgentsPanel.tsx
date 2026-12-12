@@ -130,8 +130,9 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
   const isAdmin = userRole ? isAdminRole(userRole) : false;
   const isAdminTier = isProxyAdminTierRole(userRole ?? "");
   const { proposals: queuedProposals, reload: reloadQueue } = useChangeRequests(accessToken, isAdminTier, "proposed");
-  const { proposals: ownProposals } = useChangeRequests(accessToken, canProposeRole(userRole));
-  const canPropose = ownProposals !== null && (teams?.length ?? 0) > 0;
+  const { proposals: ownProposals, reload: reloadOwn } = useChangeRequests(accessToken, canProposeRole(userRole));
+  const proposalTeams = teams ?? [];
+  const canPropose = ownProposals !== null && proposalTeams.length > 0;
 
   useEffect(() => {
     let cancelled = false;
@@ -318,6 +319,9 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
           onClose={() => setSelectedAgentId(null)}
           accessToken={accessToken}
           isAdmin={isAdmin}
+          canPropose={canPropose}
+          teams={proposalTeams}
+          onProposed={reloadOwn}
         />
       ) : (
         <AgentsTable

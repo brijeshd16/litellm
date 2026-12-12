@@ -148,6 +148,34 @@ export const mapAgentCreate = (
   return { agentData, selectedTeamId };
 };
 
+export const proposedCardEdits = (values: AgentFormValues, isDirty: (name: string) => boolean) => {
+  const { basic, skills, optional, capabilities } = AGENT_FORM_CONFIG;
+  const edits = (fields: typeof basic.fields) =>
+    Object.fromEntries(fields.filter(({ name }) => isDirty(name)).map(({ name }) => [name, values[name]]));
+  const toggles = edits(capabilities.fields);
+  return {
+    ...edits([...basic.fields, ...skills.fields, ...optional.fields]),
+    ...(Object.keys(toggles).length > 0 && { capabilities: toggles }),
+  };
+};
+
+export const proposedParamEdits = (values: AgentFormValues, isDirty: (name: string) => boolean) => {
+  const { litellm, cost } = AGENT_FORM_CONFIG;
+  const edits: Record<string, unknown> = {};
+  for (const { name } of litellm.fields) {
+    if (isDirty(name)) edits[name] = values[name] === "" ? null : values[name];
+  }
+  for (const { name } of cost.fields) {
+    if (!isDirty(name)) continue;
+    const value = String(values[name] ?? "").trim();
+    // Keep invalid input for proxy validation. JSON would serialize NaN as a clear.
+    const costValue = Number(value);
+    if (value === "") edits[name] = null;
+    else edits[name] = Number.isFinite(costValue) ? costValue : value;
+  }
+  return edits;
+};
+
 export const mapAgentEdit = (
   submitted: AgentFormValues,
   agent: Agent,
