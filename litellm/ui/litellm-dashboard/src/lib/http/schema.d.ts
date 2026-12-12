@@ -22330,6 +22330,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/change_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Change Requests
+         * @description List up to 100 requests, newest first. Callers see their own requests. Proxy admins can see all requests.
+         *     Team admins can also see their team's requests when change_request_approvers lists team_admin. Set mine=true
+         *     to limit results to requests you submitted. With resource_id, proxy admins get the resource's deployed
+         *     versions oldest first. The proposal filters and limit do not apply to version history.
+         */
+        get: operations["list_change_requests_v1_change_requests_get"];
+        put?: never;
+        /**
+         * Propose
+         * @description Propose a change to an agent, as a member of a team. A dashboard session names the team in team_id; any other
+         *     key proposes for its own team. Without a resource_id the change creates an agent, and a null change deletes the
+         *     one named. Nothing changes until an approver deploys the proposal. Proxy admins approve every proposal, and when
+         *     change_request_approvers lists team_admin an admin of the proposing team approves a create too.
+         */
+        post: operations["propose_v1_change_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/change_requests/rollback": {
         parameters: {
             query?: never;
@@ -22344,6 +22374,69 @@ export interface paths {
          * @description Write a stored version of an agent back as its next version, for a proxy admin.
          */
         post: operations["rollback_v1_change_requests_rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Change Request
+         * @description Read one change request, as its proposer, an admin, or an admin of the proposing team when
+         *     change_request_approvers lists team_admin. Credentials are hidden.
+         */
+        get: operations["get_change_request_v1_change_requests__proposal_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{proposal_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide
+         * @description Deploy a proposal, or reject it with a note, as an approver other than its proposer. Proxy admins decide every
+         *     proposal, and when change_request_approvers lists team_admin an admin of the proposing team decides a create. A
+         *     deploy fails with 409 when the resource has changed since the proposal was made.
+         */
+        post: operations["decide_v1_change_requests__proposal_id__decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{proposal_id}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw
+         * @description Withdraw your pending proposal. Omit the request body or send an empty JSON object.
+         */
+        post: operations["withdraw_v1_change_requests__proposal_id__withdraw_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -36188,6 +36281,13 @@ export interface components {
              */
             total_tokens: number;
         };
+        /** DecideRequest */
+        DecideRequest: {
+            /** Deploy */
+            deploy: boolean;
+            /** Note */
+            note?: string | null;
+        };
         /**
          * DecisionModelCheck
          * @description One predicate the decision model scores the request or response against.
@@ -47946,6 +48046,27 @@ export interface components {
             team_id: string | null;
             /** Version */
             version: number | null;
+        };
+        /**
+         * ProposeRequest
+         * @description A team's proposed change. No resource_id proposes a create; a null change proposes a delete. team_id names the
+         *     team to propose for, which only a dashboard session may do and whose user must be on it; any other key proposes
+         *     for its own team.
+         */
+        ProposeRequest: {
+            /** Change */
+            change?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /** Resource Id */
+            resource_id?: string | null;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Team Id */
+            team_id?: string | null;
         };
         /**
          * ProviderBudgetResponse
@@ -91420,6 +91541,72 @@ export interface operations {
             };
         };
     };
+    list_change_requests_v1_change_requests_get: {
+        parameters: {
+            query?: {
+                status?: ("proposed" | "deployed" | "rejected" | "withdrawn") | null;
+                resource_id?: string | null;
+                mine?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    propose_v1_change_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProposeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     rollback_v1_change_requests_rollback_post: {
         parameters: {
             query?: never;
@@ -91430,6 +91617,107 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_change_request_v1_change_requests__proposal_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_v1_change_requests__proposal_id__decide_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_v1_change_requests__proposal_id__withdraw_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
             };
         };
         responses: {

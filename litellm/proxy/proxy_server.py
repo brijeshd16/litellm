@@ -2618,10 +2618,11 @@ def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema
 
     openapi_schema = CustomOpenAPISpec.add_llm_api_request_schema_body(openapi_schema)
 
-    # Stub unloaded lazy features so they appear as Swagger sections.
-    from litellm.proxy._lazy_features import inject_lazy_stubs
+    # Keep change requests out of filtered docs before their router loads, too.
+    from litellm.proxy._lazy_features import LAZY_FEATURES, inject_lazy_stubs
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    features: Final = tuple(feature for feature in LAZY_FEATURES if feature.name != "change_requests")
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, features=features)
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set

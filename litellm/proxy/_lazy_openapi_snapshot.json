@@ -7880,6 +7880,31 @@
   "change_requests": {
     "components": {
       "schemas": {
+        "DecideRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "deploy": {
+              "title": "Deploy",
+              "type": "boolean"
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Note"
+            }
+          },
+          "required": [
+            "deploy"
+          ],
+          "title": "DecideRequest",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -8052,6 +8077,58 @@
           "title": "Proposal",
           "type": "object"
         },
+        "ProposeRequest": {
+          "additionalProperties": false,
+          "description": "A team's proposed change. No resource_id proposes a create; a null change proposes a delete. team_id names the\nteam to propose for, which only a dashboard session may do and whose user must be on it; any other key proposes\nfor its own team.",
+          "properties": {
+            "change": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/JsonValue"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Change"
+            },
+            "resource_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Resource Id"
+            },
+            "resource_type": {
+              "const": "agent",
+              "title": "Resource Type",
+              "type": "string"
+            },
+            "team_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Team Id"
+            }
+          },
+          "required": [
+            "resource_type"
+          ],
+          "title": "ProposeRequest",
+          "type": "object"
+        },
         "RollbackRequest": {
           "additionalProperties": false,
           "description": "A proxy admin's request to write a stored version of a resource back as its newest version.",
@@ -8121,6 +8198,142 @@
       }
     },
     "paths": {
+      "/v1/change_requests": {
+        "get": {
+          "description": "List up to 100 requests, newest first. Callers see their own requests. Proxy admins can see all requests.\nTeam admins can also see their team's requests when change_request_approvers lists team_admin. Set mine=true\nto limit results to requests you submitted. With resource_id, proxy admins get the resource's deployed\nversions oldest first. The proposal filters and limit do not apply to version history.",
+          "operationId": "list_change_requests_v1_change_requests_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "status",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "proposed",
+                      "deployed",
+                      "rejected",
+                      "withdrawn"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Status"
+              }
+            },
+            {
+              "in": "query",
+              "name": "resource_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Resource Id"
+              }
+            },
+            {
+              "in": "query",
+              "name": "mine",
+              "required": false,
+              "schema": {
+                "default": false,
+                "title": "Mine",
+                "type": "boolean"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "$ref": "#/components/schemas/Proposal"
+                    },
+                    "title": "Response List Change Requests V1 Change Requests Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List Change Requests",
+          "tags": [
+            "change_requests"
+          ]
+        },
+        "post": {
+          "description": "Propose a change to an agent, as a member of a team. A dashboard session names the team in team_id; any other\nkey proposes for its own team. Without a resource_id the change creates an agent, and a null change deletes the\none named. Nothing changes until an approver deploys the proposal. Proxy admins approve every proposal, and when\nchange_request_approvers lists team_admin an admin of the proposing team approves a create too.",
+          "operationId": "propose_v1_change_requests_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposeRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Propose",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      },
       "/v1/change_requests/rollback": {
         "post": {
           "description": "Write a stored version of an agent back as its next version, for a proxy admin.",
@@ -8163,6 +8376,171 @@
             }
           ],
           "summary": "Rollback",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      },
+      "/v1/change_requests/{proposal_id}": {
+        "get": {
+          "description": "Read one change request, as its proposer, an admin, or an admin of the proposing team when\nchange_request_approvers lists team_admin. Credentials are hidden.",
+          "operationId": "get_change_request_v1_change_requests__proposal_id__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "proposal_id",
+              "required": true,
+              "schema": {
+                "title": "Proposal Id",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Change Request",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      },
+      "/v1/change_requests/{proposal_id}/decide": {
+        "post": {
+          "description": "Deploy a proposal, or reject it with a note, as an approver other than its proposer. Proxy admins decide every\nproposal, and when change_request_approvers lists team_admin an admin of the proposing team decides a create. A\ndeploy fails with 409 when the resource has changed since the proposal was made.",
+          "operationId": "decide_v1_change_requests__proposal_id__decide_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "proposal_id",
+              "required": true,
+              "schema": {
+                "title": "Proposal Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecideRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Decide",
+          "tags": [
+            "change_requests"
+          ]
+        }
+      },
+      "/v1/change_requests/{proposal_id}/withdraw": {
+        "post": {
+          "description": "Withdraw your pending proposal. Omit the request body or send an empty JSON object.",
+          "operationId": "withdraw_v1_change_requests__proposal_id__withdraw_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "proposal_id",
+              "required": true,
+              "schema": {
+                "title": "Proposal Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "maxProperties": 0,
+                  "type": "object"
+                }
+              }
+            },
+            "required": false
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Withdraw",
           "tags": [
             "change_requests"
           ]

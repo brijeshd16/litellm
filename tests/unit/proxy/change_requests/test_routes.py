@@ -153,6 +153,15 @@ def test_a_request_the_routes_do_not_accept_is_refused_with_422(
 
 
 @pytest.mark.usefixtures("signed_in")
+def test_withdraw_reports_a_body_validation_error_for_an_unknown_field() -> None:
+    response: Final = CLIENT.post("/v1/change_requests/p-1/withdraw", json={"note": "test"})
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [{"type": "value_error", "loc": ["body"], "msg": "Omit the body or send an empty JSON object"}]
+    }
+
+
+@pytest.mark.usefixtures("signed_in")
 def test_listing_needs_the_database(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     response: Final = CLIENT.get("/v1/change_requests")
@@ -177,7 +186,13 @@ def test_an_internal_user_blocked_from_agents_is_blocked_from_change_requests(
     assert CLIENT.get("/v1/change_requests").status_code == 403
 
 
-OPERATIONS: Final = {"/v1/change_requests/rollback": {"post"}}
+OPERATIONS: Final = {
+    "/v1/change_requests": {"get", "post"},
+    "/v1/change_requests/rollback": {"post"},
+    "/v1/change_requests/{proposal_id}": {"get"},
+    "/v1/change_requests/{proposal_id}/withdraw": {"post"},
+    "/v1/change_requests/{proposal_id}/decide": {"post"},
+}
 
 
 def _change_request_operations(schema: Mapping[str, object]) -> Mapping[str, frozenset[str]]:
@@ -185,14 +200,37 @@ def _change_request_operations(schema: Mapping[str, object]) -> Mapping[str, fro
     return {path: frozenset(item) for path, item in paths.items() if path.startswith("/v1/change_requests")}
 
 
-def test_only_rollback_is_in_the_openapi_schema() -> None:
+def test_every_route_is_in_the_openapi_schema() -> None:
     assert _change_request_operations(APP.openapi()) == OPERATIONS
 
 
-def test_a_proxy_that_has_not_loaded_the_routes_lists_only_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_withdraw_needs_only_the_proposal_id_even_for_clients_that_send_an_empty_object() -> None:
+    path: Final = "/v1/change_requests/{proposal_id}/withdraw"
+    assert APP.openapi()["paths"][path]["post"]["requestBody"] == {
+        "required": False,
+        "content": {"application/json": {"schema": {"type": "object", "maxProperties": 0}}},
+    }
+
+
+def test_a_proxy_that_has_not_loaded_the_routes_still_lists_them_in_its_openapi_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(proxy_server, "app", FastAPI())
     stubbed: Final = proxy_server.get_openapi_schema()
     assert _change_request_operations(stubbed) == OPERATIONS
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_filtered_docs_omit_change_requests_before_and_after_loading(
+    monkeypatch: pytest.MonkeyPatch, loaded: bool
+) -> None:
+    app: Final = FastAPI()
+    if loaded:
+        app.include_router(router)
+        app.state.lazy_loaded = {routes.__name__}
+    monkeypatch.setattr(proxy_server, "app", app)
+    schema: Final = proxy_server.custom_openapi()
+    assert all(path not in schema["paths"] for path in OPERATIONS)
 
 
 def test_every_route_is_listed_for_route_checks() -> None:
