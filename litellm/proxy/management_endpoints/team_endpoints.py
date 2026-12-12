@@ -260,7 +260,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import team_counter, team_window_counter
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.base_repository import SupportsDict, SupportsModelDump
-from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
+from litellm.repositories.budget_limits_repository import rebase_budget_limits_update
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
@@ -307,6 +307,8 @@ if TYPE_CHECKING:
     from prisma import Prisma
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+
+    from litellm.proxy.db.prisma_client import PrismaTransaction
 
 router: Final = APIRouter()
 
@@ -523,11 +525,6 @@ class _TeamBudgetGuardWhere(_TeamIdWhere):
     organization_id: ReadOnly[str | None]
 
 
-class _TeamUpdateTx(BudgetLimitsTransaction, Protocol):
-    @property
-    def litellm_teamtable(self) -> "TableActions[prisma_models.LiteLLM_TeamTable]": ...
-
-
 class _MemberDeleteTx(Protocol):
     """The tables `/team/member_delete` reads while it holds the team's advisory lock.
 
@@ -674,11 +671,9 @@ async def refresh_cached_team(
     """
     Refresh the cached team object after a DB write and broadcast invalidations to other instances.
 
-    Every endpoint that mutates `litellm_teamtable` must call this so the
-    cached `LiteLLM_TeamTableCachedObj` used by `common_checks` stays in
-    sync. Without this, subsequent auth checks read a stale team and can
-    403 on permissions the DB has already granted (or, symmetrically,
-    keep granting permissions the DB has already revoked).
+    For team edits and agent grants, use `invalidate_cached_team`: by the time
+    the write finishes its post-commit work another writer can have changed
+    the permission list.
 
     `team_row` is the Prisma row returned by `update`/`find_unique` on
     `litellm_teamtable`. It is converted to `LiteLLM_TeamTableCachedObj`
@@ -702,6 +697,18 @@ async def refresh_cached_team(
 
 
 _refresh_cached_team: Final = refresh_cached_team
+
+
+# interface-ok: concurrent team edits and agent deploys may finish in the opposite order from their commits
+async def invalidate_cached_team(
+    team_row: _CacheableTeamRow,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    """Evict both team lookups without republishing a snapshot that a later commit may have superseded."""
+    team: Final = LiteLLM_TeamTableCachedObj.model_validate(team_row.model_dump())
+    await delete_cache_team_object(team_row.team_id, team.team_alias, user_api_key_cache, proxy_logging_obj)
+    await evict_budget_windows_absent_marker(entity_type=Litellm_EntityType.TEAM, entity_id=team_row.team_id)
 
 
 _GENERAL_SETTINGS: Final = TypeAdapter(dict[str, object])
@@ -1615,18 +1622,40 @@ _TEAM_UPDATE_INCLUDE: Final = MappingProxyType(
         "object_permission": True,
     }
 )
+_TEAM_PERMISSION_WRITE_TIMEOUT: Final = timedelta(seconds=30)
 
 
 async def _write_team_update(
     prisma_client: PrismaClient | None,
     team_id: str,
-    team_update_data: Mapping[str, object],
+    team_update_data: dict[str, object],  # mutable-ok: replace permissions with their id for the audit log
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
+    *,
+    can_grant_apps: bool = False,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
-    if ("budget_limits" in team_update_data or "budget_duration" in team_update_data) and prisma_client is not None:
-        async with prisma_client.tx() as tx_ctx:
-            tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+    edits_permission: Final = team_update_data.get("object_permission") is not None
+    edits_budget: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
+    if (edits_permission or edits_budget) and prisma_client is not None:
+        transaction: Final = (
+            prisma_client.tx(timeout=_TEAM_PERMISSION_WRITE_TIMEOUT) if edits_permission else prisma_client.tx()
+        )
+        async with transaction as tx_ctx:
+            tx: Final = cast("PrismaTransaction", tx_ctx)  # cast-ok: transaction exposes the same table actions
+            if edits_permission:
+                # Deploy locks the same team before appending a grant or linking its first permission.
+                locked: Final = await tx.query_raw(
+                    'SELECT team_id, object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE',
+                    team_id,
+                )
+                if not locked:
+                    raise HTTPException(status_code=404, detail={"error": f"Team not found, passed team_id={team_id}"})
+                await handle_update_object_permission(
+                    data_json=team_update_data,
+                    existing_team_row=LiteLLM_TeamTable.model_validate(locked[0]),
+                    can_grant_apps=can_grant_apps,
+                    transaction=TransactionDatabase(tx),
+                )
             rebased: Final = await rebase_budget_limits_update(
                 tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data
             )
@@ -3198,11 +3227,6 @@ async def update_team(
                 is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
                 prisma_client=prisma_client,
             )
-            updated_kv = await handle_update_object_permission(
-                data_json=updated_kv,
-                existing_team_row=existing_team_row,
-                can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
-            )
 
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
@@ -3227,9 +3251,13 @@ async def update_team(
             updated_kv["router_settings"] = safe_dumps(updated_kv["router_settings"])
 
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
-        team_update_data: Final[Mapping[str, object]] = updated_kv
         team_row: Final = await _write_team_update(
-            prisma_client, data.team_id, team_update_data, max_budget_guard, existing_team.budget_limits
+            prisma_client,
+            data.team_id,
+            updated_kv,
+            max_budget_guard,
+            existing_team.budget_limits,
+            can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3244,7 +3272,7 @@ async def update_team(
             object_permission_ids=(existing_team.object_permission_id, team_row.object_permission_id),
             user_api_key_cache=user_api_key_cache,
         )
-        await refresh_cached_team(
+        await invalidate_cached_team(
             team_row=team_row,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
@@ -3358,7 +3386,11 @@ def _set_budget_reset_at(
 
 
 async def handle_update_object_permission(
-    data_json: dict[str, object], existing_team_row: _ObjectPermissionRow, can_grant_apps: bool = False
+    data_json: dict[str, object],
+    existing_team_row: _ObjectPermissionRow,
+    can_grant_apps: bool = False,
+    *,
+    transaction: TransactionDatabase | None = None,
 ) -> dict[str, object]:
     """
     Handle the update of object permission for a team.
@@ -3372,7 +3404,7 @@ async def handle_update_object_permission(
     object_permission_id: Final = await handle_update_object_permission_common(
         data_json=data_json,
         existing_object_permission_id=existing_team_row.object_permission_id,
-        prisma_client=prisma_client,
+        prisma_client=transaction if transaction is not None else prisma_client,
         can_grant_apps=can_grant_apps,
     )
 

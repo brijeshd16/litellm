@@ -16,6 +16,7 @@ from litellm.proxy.change_requests.agent_resource import AgentResource
 from litellm.proxy.change_requests.engine import ChangeRequests
 from litellm.proxy.change_requests.types import Proposal, ProposeRequest, Refusal
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.database import Database
 from litellm.repositories.table_repositories import TeamRepository
 from litellm.types.agents import AgentCard, AgentConfig
 from tests.integration._support.database import read_rows, write_rows
@@ -40,15 +41,17 @@ class World:
         self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_ResourceVersion" WHERE resource_id = %s', (agent_id,))
         self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', (agent_id,))
 
-    async def team(self) -> str:
+    async def team(self, *, agents: Sequence[str] | None = None, access_group: str | None = None) -> str:
         team_id: Final = f"cr-deploy-{uuid.uuid4().hex}"
         await TeamRepository(self.client, use_writer=True).table.create(
             data={
                 "team_id": team_id,
                 "members_with_roles": json.dumps(MEMBERS),
+                **({"object_permission": {"create": {"agents": list(agents)}}} if agents is not None else {}),
+                **({"access_group_ids": [access_group]} if access_group is not None else {}),
             }
         )
-        self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,))
+        self.cleanup.callback(remove_team, team_id)
         return team_id
 
     async def admin_agent(self, fields: Mapping[str, object] | None = None) -> str:
@@ -99,10 +102,16 @@ async def isolated_world(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[Worl
         )
 
     async with connected_proxy_prisma(os.environ["DATABASE_URL"]) as client:
+        database: Final = await Database.open(
+            client, os.environ["DATABASE_URL"], None, writer_connections=2, reader_connections=0
+        )
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         engine: Final = ChangeRequests(client, {"agent": AgentResource(client)}, members_of)
-        with ExitStack() as cleanup:
-            yield World(engine, client, cleanup)
+        try:
+            with ExitStack() as cleanup:
+                yield World(engine, client, cleanup)
+        finally:
+            await database.aclose()
 
 
 def agent_rows(agent_id: str) -> Sequence[Mapping[str, object]]:
@@ -122,3 +131,21 @@ def versions_of(resource_id: str) -> Sequence[tuple[object, ...]]:
             (resource_id,),
         )
     ]
+
+
+def remove_team(team_id: str) -> None:
+    write_rows(
+        'WITH removed AS (DELETE FROM "LiteLLM_TeamTable" WHERE team_id = %s RETURNING object_permission_id) '
+        'DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id IN '
+        "(SELECT object_permission_id FROM removed)",
+        (team_id,),
+    )
+
+
+def team_agents(team_id: str) -> object:
+    rows: Final = read_rows(
+        'SELECT p.agents FROM "LiteLLM_TeamTable" t LEFT JOIN "LiteLLM_ObjectPermissionTable" p '
+        "USING (object_permission_id) WHERE t.team_id = %s",
+        (team_id,),
+    )
+    return rows[0]["agents"]

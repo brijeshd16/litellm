@@ -2,6 +2,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import Sequence
+from datetime import timedelta
 from typing import Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -10,16 +11,27 @@ import pytest
 from fastapi import HTTPException, Request
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from pydantic import TypeAdapter
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UpdateTeamRequest, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints import agent_registry, endpoints
 from litellm.proxy.agent_endpoints.agent_registry import AgentDeploy, AgentRegistry
+from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
+from litellm.proxy.change_requests.agent_grant import grant_agent_to_restricted_team
 from litellm.proxy.change_requests.types import Proposal, ProposeRequest, Refusal, SnapshotConfig
 from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+from litellm.proxy.management_endpoints.team_endpoints import update_team
 from litellm.types.agents import AgentConfig
 from tests.integration._support.database import read_rows, write_rows
-from tests.integration.management._change_request_world import ADMIN, BASE_URL, agent_rows, isolated_world, versions_of
+from tests.integration.management._change_request_world import (
+    ADMIN,
+    BASE_URL,
+    agent_rows,
+    isolated_world,
+    team_agents,
+    versions_of,
+)
 
 
 @pytest.mark.asyncio
@@ -114,8 +126,8 @@ async def test_a_deploy_on_a_read_only_writer_can_be_retried(monkeypatch: pytest
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["create", "rename", "delete"])
-async def test_a_deploy_answers_with_the_committed_version_even_if_history_is_then_locked(
+@pytest.mark.parametrize("action", ["create", "rename", "delete", "grant"])
+async def test_a_deploy_answers_with_the_committed_version_even_if_history_or_team_is_then_locked(
     monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
     from prisma.client import TransactionManager
@@ -126,7 +138,9 @@ async def test_a_deploy_answers_with_the_committed_version_even_if_history_is_th
     monkeypatch.setenv("DATABASE_URL", urlunsplit(parts._replace(query=query)))
     async with isolated_world(monkeypatch) as world:
         monkeypatch.setenv("DATABASE_URL", database_url)
-        if action == "create":
+        if action == "grant":
+            proposal = await world.propose_create(await world.team(agents=["fake-existing"]))
+        elif action == "create":
             proposal = await world.propose_create(await world.team())
         else:
             agent_id: Final = await world.admin_agent()
@@ -139,7 +153,10 @@ async def test_a_deploy_answers_with_the_committed_version_even_if_history_is_th
 
             async def commit_then_lock(tx: TransactionManager) -> None:
                 await commit(tx)
-                _ = holder.execute('LOCK TABLE "LiteLLM_ResourceVersion" IN ACCESS EXCLUSIVE MODE')
+                if action == "grant":
+                    _ = holder.execute('LOCK TABLE "LiteLLM_TeamTable" IN ACCESS EXCLUSIVE MODE')
+                else:
+                    _ = holder.execute('LOCK TABLE "LiteLLM_ResourceVersion" IN ACCESS EXCLUSIVE MODE')
 
             patch.setattr(TransactionManager, "commit", commit_then_lock)
             answer: Final = await world.engine.deploy(ADMIN, proposal.id, BASE_URL, note="")
@@ -482,6 +499,30 @@ async def _until_a_query_waits_on(writer_pid: int) -> int:
 
 
 @pytest.mark.asyncio
+async def test_an_unrelated_team_edit_finishing_after_deploy_keeps_the_cached_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with isolated_world(monkeypatch) as world:
+        old: Final = await world.admin_agent()
+        team: Final = await world.team(agents=[old])
+        proposal: Final = await world.propose_create(team)
+        member: Final = UserAPIKeyAuth(user_id="ana", team_id=team)
+        edit: Final = UpdateTeamRequest.model_validate(
+            {"team_id": team, "object_permission": {"vector_stores": ["store"]}}
+        )
+        request: Final = Request({"type": "http", "method": "POST", "path": "/team/update", "headers": []})
+        with psycopg.connect(os.environ["DATABASE_URL"]) as lock:
+            lock.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (team,))
+            editing: Final = asyncio.ensure_future(update_team(edit, request, ADMIN, None))
+            await _until_a_query_waits_on(lock.info.backend_pid)
+            await world.deployed(proposal)
+            assert await AgentRequestHandler.is_agent_allowed(proposal.resource_id, member)
+        await editing
+        assert team_agents(team) == [old, proposal.resource_id]
+        assert await AgentRequestHandler.is_agent_allowed(proposal.resource_id, member)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delete", [False, True])
 async def test_rejection_while_deploy_waits_for_the_agent_rolls_back_the_write(
     monkeypatch: pytest.MonkeyPatch, delete: bool
@@ -550,3 +591,111 @@ async def test_only_winning_writes_advance_the_agent_and_its_history(actions: Se
                     break
                 (row,) = agent_rows(agent)
                 assert (row["version"], row["agent_name"]) == (version, name)
+
+
+@pytest.mark.asyncio
+async def test_deploy_preserves_a_grant_an_admin_already_added_for_the_pending_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with isolated_world(monkeypatch) as world:
+        team: Final = await world.team(agents=["original"])
+        proposal: Final = await world.propose_create(team)
+        assigned: Final = ["original", proposal.resource_id]
+        edit: Final = UpdateTeamRequest.model_validate({"team_id": team, "object_permission": {"agents": assigned}})
+        request: Final = Request({"type": "http", "method": "POST", "path": "/team/update", "headers": []})
+        await update_team(edit, request, ADMIN, None)
+        assert team_agents(team) == assigned
+        deployed: Final = await world.deployed(proposal)
+        grants: Final = team_agents(team)
+    assert deployed.version == 1
+    assert grants == assigned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("replacement", [None, [], ["replacement"]])
+async def test_a_team_edit_only_replaces_a_concurrent_grant_if_it_supplies_agents(
+    monkeypatch: pytest.MonkeyPatch, existing: bool, replacement: list[str] | None
+) -> None:
+    async with isolated_world(monkeypatch) as world:
+        prior: Final = ["original"] if existing else []
+        team: Final = await world.team(agents=prior or None, access_group="group-a")
+        changes: Final = {"vector_stores": ["store"], **({"agents": replacement} if replacement is not None else {})}
+        edit: Final = UpdateTeamRequest.model_validate({"team_id": team, "object_permission": changes})
+        request: Final = Request({"type": "http", "method": "POST", "path": "/team/update", "headers": []})
+        async with world.client.db.tx(timeout=timedelta(seconds=30)) as grant:
+            await grant_agent_to_restricted_team(grant, team, "deployed")
+            owner: Final = await grant.query_raw("SELECT pg_backend_pid() AS pid")
+            editing: Final = asyncio.ensure_future(update_team(edit, request, ADMIN, None))
+            await _until_a_query_waits_on(int(str(owner[0]["pid"])))
+            if existing and replacement is None:
+                # Keep the grant open beyond Prisma's five-second default while the unrelated edit waits.
+                await grant.query_raw("SELECT 1 AS held FROM pg_sleep(7)")
+        await editing
+        linked: Final = read_rows(
+            'SELECT agents, vector_stores FROM "LiteLLM_TeamTable" JOIN "LiteLLM_ObjectPermissionTable" '
+            "USING (object_permission_id) WHERE team_id = %s",
+            (team,),
+        )
+    expected: Final = [*prior, "deployed"] if replacement is None else replacement
+    assert linked == [{"agents": expected, "vector_stores": ["store"]}]
+
+
+@pytest.mark.asyncio
+async def test_a_create_deployed_while_another_write_gives_the_team_its_first_agent_grant_keeps_both_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held_agent: Final = f"cr-held-{uuid.uuid4().hex}"
+    held_permission: Final = f"cr-held-permission-{uuid.uuid4().hex}"
+    async with isolated_world(monkeypatch) as world:
+        team: Final = await world.team(access_group="group-a")
+        create: Final = await world.propose_create(team)
+        with psycopg.connect(os.environ["DATABASE_URL"]) as grant:
+            grant.execute(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s, ARRAY[%s])',
+                (held_permission, held_agent),
+            )
+            grant.execute(
+                'UPDATE "LiteLLM_TeamTable" SET object_permission_id = %s WHERE team_id = %s', (held_permission, team)
+            )
+            deploy: Final = asyncio.create_task(world.deployed(create))
+            await _until_a_query_waits_on(grant.info.backend_pid)
+        await deploy
+        granted: Final = team_agents(team)
+        permissions: Final = read_rows(
+            'SELECT agents FROM "LiteLLM_ObjectPermissionTable" WHERE %s = ANY(agents)', (create.resource_id,)
+        )
+    assert granted == [held_agent, create.resource_id]
+    assert [row["agents"] for row in permissions] == [[held_agent, create.resource_id]]
+
+
+@pytest.mark.asyncio
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(("agents", "group", "open")), st.lists(st.booleans(), min_size=2, max_size=5))
+async def test_concurrent_creates_and_retries_grant_each_winner_once(
+    restriction: str, decisions: Sequence[bool]
+) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        async with isolated_world(patch) as world:
+            existing: Final = ("existing",) if restriction == "agents" else None
+            team: Final = await world.team(agents=existing, access_group="group" if restriction == "group" else None)
+            proposals: Final = [await world.propose_create(team) for _ in decisions]
+            results: Final = await asyncio.gather(
+                *(
+                    world.deploy(p) if deploy else world.engine.reject(ADMIN, p.id, None, BASE_URL)
+                    for p, deploy in zip(proposals, decisions, strict=True)
+                )
+            )
+            retries: Final = await asyncio.gather(*(world.deploy(p) for p in proposals))
+            grants: Final = team_agents(team)
+            winners: Final = [p.resource_id for p, deploy in zip(proposals, decisions, strict=True) if deploy]
+            assert [r.status for r in results if isinstance(r, Proposal)] == [
+                "deployed" if deploy else "rejected" for deploy in decisions
+            ]
+            assert [r.status_code for r in retries if isinstance(r, Refusal)] == [409] * len(decisions)
+            assert [p.resource_id for p in proposals if agent_rows(p.resource_id)] == winners
+            if restriction == "open" or (restriction == "group" and not winners):
+                assert grants is None
+            else:
+                recorded: Final = TypeAdapter(list[str]).validate_python(grants, strict=True)
+                assert sorted(recorded) == sorted([*(existing or ()), *winners])

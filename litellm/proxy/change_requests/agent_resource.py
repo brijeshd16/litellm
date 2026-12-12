@@ -158,7 +158,9 @@ class AgentResource:
                 self._prisma_client,
                 by,
                 agent_id=change.resource_id,
-                deploy=AgentDeploy(change.proposal_id, note=change.note, decided_at=change.decided_at),
+                deploy=AgentDeploy(
+                    change.proposal_id, note=change.note, decided_at=change.decided_at, grant_team_id=change.team_id
+                ),
             )
         except HTTPException as e:
             return Refusal(status_code=e.status_code, detail=str(e.detail))
