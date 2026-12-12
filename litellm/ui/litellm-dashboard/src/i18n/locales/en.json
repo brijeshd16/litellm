@@ -618,6 +618,28 @@
         "rejected": "Rejected the change to {{name}}",
         "failed": "Could not decide the change to {{name}}"
       },
+      "mine": {
+        "title": "My agent change proposals",
+        "description": "Changes you proposed. An admin deploys or rejects each one.",
+        "empty": "You have not proposed any agent changes.",
+        "version": "Version {{version}}",
+        "status": "Status",
+        "note": "Admin note",
+        "statuses": {
+          "proposed": "Waiting for review",
+          "deployed": "Deployed",
+          "rejected": "Rejected",
+          "withdrawn": "Withdrawn"
+        },
+        "withdraw": "Withdraw",
+        "withdrawLabel": "Withdraw the change to {{name}}",
+        "withdrawn": "Withdrew the change to {{name}}",
+        "withdrawFailed": "Could not withdraw the change to {{name}}",
+        "proposeAgain": "Propose again",
+        "proposeAgainLabel": "Propose the change to {{name}} again",
+        "proposeDeletion": "Propose deletion",
+        "confirmDeletion": "Ask an admin to delete {{name}} for team {{team}}? The agent stays live until an admin approves the proposal."
+      },
       "outOfDate": "Out of date",
       "review": "Review {{name}}",
       "reviewShort": "Review",

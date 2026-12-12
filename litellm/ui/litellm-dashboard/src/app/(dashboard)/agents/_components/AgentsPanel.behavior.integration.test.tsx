@@ -1,9 +1,11 @@
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { effectiveSessionRole, isViewOnlySessionRole } from "@/utils/roles";
+import { NuqsTestingAdapter } from "nuqs/adapters/testing";
+import { jsonResponse } from "../../../../../tests/test-utils";
 import { act, render as renderBare, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
 import type { Agent } from "@/components/agents/types";
 import * as networking from "@/components/networking";
@@ -11,6 +13,7 @@ import type { Team } from "@/components/key_team_helpers/key_list";
 
 vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
+  getAgentInfo: vi.fn(),
   getAgentCreateMetadata: vi.fn().mockResolvedValue([]),
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
@@ -25,7 +28,11 @@ const team = { team_id: "team-1", team_alias: "Platform" } as Team;
 const render = (ui: React.ReactElement) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return renderBare(ui, {
-    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    wrapper: ({ children }) => (
+      <NuqsTestingAdapter>
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      </NuqsTestingAdapter>
+    ),
   });
 };
 
@@ -947,6 +954,7 @@ describe("AgentsPanel", () => {
     render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
 
     expect(await screen.findByRole("button", { name: "Propose New Agent" })).toBeInTheDocument();
+    expect(screen.getByText("My agent change proposals")).toBeInTheDocument();
     expect(screen.queryByText("Add New Agent")).not.toBeInTheDocument();
     expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", undefined);
   });
@@ -958,5 +966,69 @@ describe("AgentsPanel", () => {
       expect(networking.listChangeRequestsCall).toHaveBeenCalled();
     });
     expect(screen.queryByRole("button", { name: "Propose New Agent" })).not.toBeInTheDocument();
+    expect(screen.queryByText("My agent change proposals")).not.toBeInTheDocument();
+  });
+
+  describe("proposing again", () => {
+    afterEach(() => vi.unstubAllGlobals());
+    const rejected = {
+      id: "cr-1",
+      resource_type: "agent",
+      resource_id: "agent-1",
+      made_from: 1,
+      is_create: false,
+      out_of_date: false,
+      status: "rejected" as const,
+      version: null,
+      config: { agent_name: "refund-bot-v2" },
+      team_id: "team-1",
+      created_by: "alice",
+      decided_by: "admin-1",
+      note: "Use the shared model",
+      created_at: "2026-12-01T10:00:00Z",
+      decided_at: "2026-12-02T10:00:00Z",
+    };
+    const proposeAgain = async (agents: { agent_id: string; agent_name: string }[], proposal = rejected) => {
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([proposal]);
+      vi.mocked(networking.getAgentsList).mockResolvedValue({
+        agents: agents.map((agent) => ({ ...refundBot, ...agent, litellm_params: { model: "gpt-4" } })),
+      });
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole="Internal User" userId="alice" teams={[team]} />);
+      const button = await screen.findByRole("button", { name: "Propose the change to refund-bot-v2 again" });
+      await waitFor(() => expect(networking.getAgentsList).toHaveBeenCalled());
+      if (agents.length > 0) await screen.findByText(agents[0].agent_name);
+      await user.click(button);
+    };
+
+    it("offers no propose again to a team member on no team", async () => {
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([rejected]);
+      vi.mocked(networking.getAgentsList).mockResolvedValue({
+        agents: [refundBot],
+      });
+
+      render(<AgentsPanel accessToken="test-token" userRole="Internal User" userId="alice" teams={[]} />);
+
+      expect(await screen.findByText("Update")).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Propose the change to refund-bot-v2 again" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("opens the settings of the agent when it is still live", async () => {
+      vi.stubGlobal("fetch", async () => jsonResponse([]));
+      vi.mocked(networking.getAgentInfo).mockResolvedValue(refundBot);
+      await proposeAgain([{ agent_id: "agent-1", agent_name: "refund-bot" }]);
+
+      expect(await screen.findByRole("tab", { name: "Settings" })).toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Propose New Agent" })).not.toBeInTheDocument();
+    });
+
+    it("opens the new agent form for a rejected create", async () => {
+      await proposeAgain([], { ...rejected, made_from: 0, is_create: true });
+
+      expect(await screen.findByRole("dialog", { name: "Propose New Agent" })).toBeInTheDocument();
+      expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
+    });
   });
 });

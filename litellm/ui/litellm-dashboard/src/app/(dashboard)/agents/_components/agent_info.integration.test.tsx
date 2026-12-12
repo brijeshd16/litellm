@@ -628,8 +628,7 @@ describe("AgentInfoView update payload", () => {
       expect(token).toBe("tok");
       expect(proposal.resourceId).toBe("agent-1");
       expect(proposal.teamId).toBe("team-1");
-      expect(Object.keys(proposal.change)).toEqual(["agent_name"]);
-      expect(proposal.change.agent_name).toBe("renamed-agent");
+      expect(proposal.change).toStrictEqual({ agent_name: "renamed-agent" });
       expect(networking.patchAgentCall).not.toHaveBeenCalled();
       expect(onProposed).toHaveBeenCalledTimes(1);
 

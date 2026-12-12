@@ -1,15 +1,16 @@
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { type ChangeRequest, getAgentsList, deleteAgentCall } from "@/components/networking";
+import { getAgentsList, deleteAgentCall, type ChangeRequest } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
 import AgentChangeQueue from "./AgentChangeQueue";
+import MyAgentProposals from "./MyAgentProposals";
 import { canProposeRole } from "./agent_change_requests";
 import { useChangeRequests } from "@/app/(dashboard)/hooks/changeRequests/useChangeRequests";
 import { toast } from "@/lib/toast";
@@ -113,10 +114,20 @@ const awaitingDeployment = (proposal: ChangeRequest, agent?: Agent): boolean => 
   );
 };
 
+const canProposeForTeam = (proposals: ChangeRequest[] | null, teams?: Team[] | null) =>
+  proposals !== null && (teams?.length ?? 0) > 0;
+
+const filterHealthyAgents = (rows: Agent[], healthy: Agent[] | null) => {
+  if (!healthy) return null;
+  const healthyIds = new Set(healthy.map((agent) => agent.agent_id));
+  return rows.filter((agent) => healthyIds.has(agent.agent_id));
+};
+
 const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId, isViewOnly, teams }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[] | null>(null);
+  const [lastSaved, setLastSaved] = useState<Agent | null>(null);
   const [healthyAgents, setHealthyAgents] = useState<Agent[] | null>(null);
   const [openForm, setOpenForm] = useState<"create" | "propose" | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -127,12 +138,16 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
   const activeRefresh = React.useRef<AgentRefresh | null>(null);
 
-  const isAdmin = userRole ? isAdminRole(userRole) : false;
-  const isAdminTier = isProxyAdminTierRole(userRole ?? "");
+  const role = userRole ?? "";
+  const isAdmin = isAdminRole(role);
+  const isAdminTier = isProxyAdminTierRole(role);
   const { proposals: queuedProposals, reload: reloadQueue } = useChangeRequests(accessToken, isAdminTier, "proposed");
-  const { proposals: ownProposals, reload: reloadOwn } = useChangeRequests(accessToken, canProposeRole(userRole));
-  const proposalTeams = teams ?? [];
-  const canPropose = ownProposals !== null && proposalTeams.length > 0;
+  const { proposals: visibleProposals, reload: reloadOwn } = useChangeRequests(accessToken, canProposeRole(userRole));
+  const canPropose = canProposeForTeam(visibleProposals, teams);
+  const ownProposals = useMemo(
+    () => visibleProposals?.filter((proposal) => proposal.created_by === userId),
+    [visibleProposals, userId],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -169,7 +184,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
     };
   }, [accessToken]);
 
-  const refetchAgents = async (healthCheck: boolean, deployed?: ChangeRequest) => {
+  const refetchAgents = async (healthCheck: boolean, deployed?: ChangeRequest, saved?: Agent) => {
     if (!accessToken || !activeRefresh.current) return;
     window.clearTimeout(activeRefresh.current.timer);
     const { deployments } = activeRefresh.current;
@@ -177,8 +192,18 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
     const refresh: AgentRefresh = { healthCheck, deployments };
     activeRefresh.current = refresh;
 
+    // A different worker may still list the agent under its previous name.
+    const withSavedName = (rows: Agent[]) => {
+      if (!saved) return rows;
+      return rows.map((row) => {
+        if (row.agent_id !== saved.agent_id) return row;
+        if (row.updated_at && saved.updated_at && Date.parse(row.updated_at) > Date.parse(saved.updated_at)) return row;
+        return { ...row, agent_name: saved.agent_name };
+      });
+    };
+
     try {
-      if (healthCheck && !queuedProposals && !deployments.size) {
+      if (healthCheck && !queuedProposals && !deployments.size && !saved) {
         const healthy = await getAgentsList(accessToken, true);
         if (activeRefresh.current === refresh) setHealthyAgents(healthy.agents || []);
         return;
@@ -191,15 +216,15 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
       const agents = live && reconcileDeployments(deployments, live.agents);
       const retryIn = nextDeploymentRetry(deployments);
       if (Number.isFinite(retryIn)) {
-        refresh.timer = window.setTimeout(() => refetchAgents(healthCheck), retryIn);
+        refresh.timer = window.setTimeout(() => refetchAgents(healthCheck, undefined, saved), retryIn);
         return;
       }
       if (!agents) return;
-      setAgentsList(agents);
+      const rows = withSavedName(agents);
+      setAgentsList(saved && !rows.some((row) => row.agent_id === saved.agent_id) ? [...rows, saved] : rows);
       const healthy = healthCheck ? await getAgentsList(accessToken, true) : null;
       if (activeRefresh.current !== refresh) return;
-      const healthyIds = healthy && new Set(healthy.agents.map((agent) => agent.agent_id));
-      setHealthyAgents(healthyIds ? agents.filter((agent) => healthyIds.has(agent.agent_id)) : null);
+      setHealthyAgents(filterHealthyAgents(rows, healthy && healthy.agents));
     } catch (error) {
       console.error("Error fetching agents:", error);
     }
@@ -233,9 +258,24 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
     return refetchAgents(activeRefresh.current.healthCheck, deployed);
   };
 
-  const handleSuccess = () => {
+  const handleSuccess = (saved?: Agent) => {
     reloadQueue();
-    return refetchAgents(healthCheckEnabled);
+    reloadOwn();
+    return refetchAgents(healthCheckEnabled, undefined, saved);
+  };
+
+  const handleUpdated = (saved: Agent) => {
+    setLastSaved(saved);
+    activeRefresh.current?.deployments.delete(saved.agent_id);
+    return handleSuccess(saved);
+  };
+
+  const handleProposeAgain = (proposal: ChangeRequest) => {
+    if (proposal.is_create) {
+      handleAddAgent();
+    } else {
+      setSelectedAgentId(proposal.resource_id);
+    }
   };
 
   const handleDeleteClick = (agentId: string, agentName: string) => {
@@ -295,7 +335,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
           agents={agentsList}
           accessToken={accessToken}
           userId={userId}
-          canDecide={isProxyAdminRole(userRole ?? "") && !isViewOnly}
+          canDecide={isProxyAdminRole(role) && !isViewOnly}
           onDecided={handleDecision}
         />
       )}
@@ -309,18 +349,30 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
         </div>
       )}
 
+      {ownProposals && (
+        // Keep pending withdrawals disabled when the member returns from agent details.
+        <React.Activity mode={selectedAgentId ? "hidden" : "visible"}>
+          <MyAgentProposals
+            proposals={ownProposals}
+            agents={agentsList}
+            teams={teams ?? []}
+            accessToken={accessToken}
+            onChanged={handleSuccess}
+            onProposeAgain={canPropose ? handleProposeAgain : undefined}
+          />
+        </React.Activity>
+      )}
+
       {selectedAgentId ? (
         <AgentInfoView
           agentId={selectedAgentId}
-          onUpdated={() => {
-            activeRefresh.current?.deployments.delete(selectedAgentId);
-            return handleSuccess();
-          }}
+          lastSaved={lastSaved}
+          onUpdated={handleUpdated}
           onClose={() => setSelectedAgentId(null)}
           accessToken={accessToken}
           isAdmin={isAdmin}
           canPropose={canPropose}
-          teams={proposalTeams}
+          teams={teams ?? []}
           onProposed={reloadOwn}
         />
       ) : (

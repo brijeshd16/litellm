@@ -66,7 +66,8 @@ import { useResetDetailState } from "@/hooks/useUrlTab";
 interface AgentInfoViewProps {
   agentId: string;
   onClose: () => void;
-  onUpdated?: () => void;
+  lastSaved?: Agent | null;
+  onUpdated?: (saved: Agent) => void;
   accessToken: string | null;
   isAdmin: boolean;
   canPropose?: boolean;
@@ -97,6 +98,7 @@ const DetailItem: React.FC<{ label: React.ReactNode; children: React.ReactNode }
 const AgentInfoView: React.FC<AgentInfoViewProps> = ({
   agentId,
   onClose,
+  lastSaved,
   onUpdated,
   accessToken,
   isAdmin,
@@ -144,12 +146,21 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
     fetchAgentInfo();
   }, [agentId, accessToken]);
 
-  const fetchAgentInfo = async () => {
+  const fetchAgentInfo = async (saved?: Agent) => {
     if (!accessToken) return;
 
     setIsLoading(true);
     try {
-      const data = await getAgentInfo(accessToken, agentId);
+      let data = saved ?? (await getAgentInfo(accessToken, agentId));
+      if (
+        !saved &&
+        lastSaved?.agent_id === data.agent_id &&
+        lastSaved.updated_at &&
+        data.updated_at &&
+        Date.parse(lastSaved.updated_at) > Date.parse(data.updated_at)
+      ) {
+        data = lastSaved;
+      }
       setAgent(data);
 
       // Detect agent type
@@ -291,11 +302,11 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
         onProposed?.();
         return;
       }
-      await patchAgentCall(accessToken, agentId, payload);
-      onUpdated?.();
+      const saved = await patchAgentCall(accessToken, agentId, payload);
+      onUpdated?.(saved);
       toast.success(t("agents.info.toasts.updated"));
       setIsEditing(false);
-      fetchAgentInfo();
+      await fetchAgentInfo(saved);
     } catch (error) {
       console.error("Error updating agent:", error);
       if (proposing) {

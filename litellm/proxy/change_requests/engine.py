@@ -36,6 +36,8 @@ _VIEW_ONLY_ROLES: Final = frozenset((LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, L
 class GovernedResource(Protocol):
     async def read(self, caller: UserAPIKeyAuth, resource_id: str, /) -> Version | Refusal: ...
 
+    async def retry_names(self, caller: UserAPIKeyAuth, resource_ids: Sequence[str], /) -> Mapping[str, str]: ...
+
     async def review_versions(self, resource_ids: Sequence[str], /) -> Mapping[str, Version]: ...
 
     async def validate(
@@ -284,6 +286,8 @@ class ChangeRequests:
         author: Final = None if user_api_key_has_admin_view(caller) else caller.user_id or ""
         rows: Final = await self._proposal_rows(status=status, author=author)
         shown: Final = await self._shown(caller, rows, request_base_url)
+        if status is None and caller.team_id == UI_TEAM_ID and caller.user_role == LitellmUserRoles.INTERNAL_USER:
+            return await self._with_retry_names(caller, shown)
         if status != "proposed" or not user_api_key_has_admin_view(caller):
             return shown
         # The worker serving the dashboard's agent list can still have the previous version.
@@ -313,6 +317,24 @@ class ChangeRequests:
             )
 
         return tuple(review(item, row) for item, row in zip(shown, rows, strict=True))
+
+    async def _with_retry_names(self, caller: UserAPIKeyAuth, shown: Sequence[Proposal]) -> Sequence[Proposal]:
+        candidates: Final = tuple(
+            item
+            for item in shown
+            if item.resource_type == "agent"
+            and not item.is_create
+            and (item.out_of_date or item.status in ("withdrawn", "rejected"))
+        )
+        if not candidates:
+            return shown
+        ids: Final = tuple({item.resource_id for item in candidates})
+        names: Final = await self._resources["agent"].retry_names(caller, ids)
+        targets: Final = {item.id: names[item.resource_id] for item in candidates if item.resource_id in names}
+        return tuple(
+            item.model_copy(update={"live_config": {"agent_name": targets[item.id]}}) if item.id in targets else item
+            for item in shown
+        )
 
     async def _decidable(self, caller: UserAPIKeyAuth, proposal_id: str) -> "VersionRow | Refusal":
         if caller.user_role != LitellmUserRoles.PROXY_ADMIN:

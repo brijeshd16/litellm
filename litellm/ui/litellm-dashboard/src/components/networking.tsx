@@ -5857,9 +5857,16 @@ export const listChangeRequestsCall = async (
   }
 };
 
+export const withdrawChangeRequestCall = async (accessToken: string, proposalId: string): Promise<ChangeRequest> =>
+  await apiClient.post<ChangeRequest>(`/v1/change_requests/${encodeURIComponent(proposalId)}/withdraw`, {
+    accessToken,
+  });
+
 export const proposeAgentChangeCall = async (
   accessToken: string,
-  proposal: { resourceId?: string; change: Record<string, unknown>; teamId?: string },
+  proposal:
+    | { resourceId?: string; change: Record<string, unknown>; teamId?: string }
+    | { resourceId: string; change: null; teamId: string },
 ): Promise<ChangeRequest> =>
   await apiClient.post<ChangeRequest>("/v1/change_requests", {
     accessToken,
@@ -5942,7 +5949,7 @@ export const patchAgentCall = async (
     }
 
     const data = await response.json();
-    return data;
+    return toAgent(data);
   } catch (error) {
     console.error("Failed to update guardrail:", error);
     throw error;

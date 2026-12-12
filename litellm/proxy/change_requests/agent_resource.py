@@ -82,6 +82,27 @@ class AgentResource:
         live: Final = None if row is None else agent_version(row)
         return live or Refusal(status_code=404, detail=f"Agent with ID {agent_id} not found")
 
+    async def retry_names(self, caller: UserAPIKeyAuth, agent_ids: Sequence[str]) -> Mapping[str, str]:
+        rows: Final = await agents_table(self._prisma_client, use_writer=True).find_many(
+            # bounded-ok: one page of the author's proposals, at most 100 distinct targets.
+            where={"agent_id": {"in": agent_ids}},
+            include=AGENT_INCLUDE,
+        )
+        access: Final = await AgentRequestHandler.resolve_agent_access(caller, strict=caller.requires_fresh_policy)
+
+        async def allowed(row: AgentRecord) -> bool:
+            try:
+                agent: Final = AgentResponse.model_validate(row.model_dump())
+                return (
+                    await AgentRequestHandler.is_agent_allowed(agent.agent_id, caller)
+                    if agent.identity_managed
+                    else AgentRequestHandler.allows_unmanaged_agent(access, agent.agent_id)
+                )
+            except (HTTPException, ValidationError):
+                return False
+
+        return {row.agent_id: row.agent_name for row in rows if await allowed(row)}
+
     async def review_versions(self, agent_ids: Sequence[str]) -> Mapping[str, Version]:
         rows: Final = await agents_table(self._prisma_client, use_writer=True).find_many(
             # bounded-ok: the review queue contains at most one page of 100 proposals.

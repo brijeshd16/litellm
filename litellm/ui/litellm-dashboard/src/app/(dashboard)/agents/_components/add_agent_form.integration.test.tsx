@@ -947,6 +947,7 @@ describe("AddAgentForm submit payload", () => {
       expect(token).toBe("tok");
       expect(proposal.teamId).toBe("team-1");
       expect(proposal.resourceId).toBeUndefined();
+      if (proposal.change === null) throw new Error("Expected a new agent proposal");
       expect(proposal.change.agent_name).toBe("team-agent");
       expect(Object.keys(proposal.change).filter((key) => !PROPOSABLE_FIELDS.some((field) => field === key))).toEqual(
         [],
