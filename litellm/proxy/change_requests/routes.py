@@ -14,6 +14,7 @@ from litellm.proxy.change_requests.agent_resource import AgentResource
 from litellm.proxy.change_requests.engine import ChangeRequests
 from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal, RollbackRequest
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
+from litellm.types.integrations.slack_alerting import AlertType
 
 _T = TypeVar("_T")
 _CHANGE_REQUESTS_FLAG: Final = TypeAdapter(bool)
@@ -65,6 +66,14 @@ async def _team(team_id: str) -> LiteLLM_TeamTable | None:
         return None
 
 
+async def _alert(alert_type: AlertType, message: str) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await proxy_logging_obj.slack_alerting_instance.send_alert(
+        message=message, level="Medium", alert_type=alert_type, alerting_metadata={}
+    )
+
+
 def team_admins_approve() -> bool:
     from litellm.proxy.proxy_server import current_general_settings
 
@@ -82,6 +91,7 @@ def _engine() -> ChangeRequests:
         {"agent": AgentResource(prisma_client)},
         _team,
         team_admins_approve(),
+        _alert,
     )
 
 

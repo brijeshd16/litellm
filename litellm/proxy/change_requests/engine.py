@@ -10,6 +10,7 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.change_requests.agent_config import NEW_AGENT_CONFIG, hidden_agent_changes
 from litellm.proxy.change_requests.types import (
@@ -25,6 +26,7 @@ from litellm.proxy.change_requests.versions import DeployFailed, Version
 from litellm.proxy.management.teams.authz import is_team_admin, is_team_member
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import ResourceVersionRepository
+from litellm.types.integrations.slack_alerting import AlertType
 from litellm.types.proxy.auth.user_api_key_auth import user_api_key_has_admin_view
 
 if TYPE_CHECKING:
@@ -63,6 +65,7 @@ class _VersionGroup(TypedDict):
 
 
 TeamLookup: TypeAlias = Callable[[str], Awaitable[LiteLLM_TeamTable | None]]
+AlertSender: TypeAlias = Callable[[AlertType, str], Awaitable[None]]
 _VERSION_GROUPS: Final = TypeAdapter(list[_VersionGroup])
 _PAGE: Final = 100
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
@@ -111,6 +114,10 @@ async def _write(operation: Awaitable[_T]) -> _T | Refusal:
         return Refusal(status_code=503, detail="The change request database is read-only")
 
 
+async def no_alert(alert_type: AlertType, message: str) -> None:
+    return None
+
+
 class ChangeRequests:
     def __init__(
         self,
@@ -118,12 +125,14 @@ class ChangeRequests:
         resources: Mapping[str, GovernedResource],
         team_lookup: TeamLookup,
         team_admins_approve: bool = False,
+        alert: AlertSender = no_alert,
     ) -> None:
         self._versions: Final = ResourceVersionRepository(prisma_client, use_writer=True).table
         self._db: Final = prisma_client.writer_db
         self._resources: Final = resources
         self._team_lookup: Final = team_lookup
         self._team_admins_approve: Final = team_admins_approve
+        self._alert: Final = alert
 
     @_refuse_when_busy
     async def propose(
@@ -195,7 +204,8 @@ class ChangeRequests:
         if isinstance(row, Refusal):
             return row
         # Report the version read for this proposal. Get and list check for intervening deployments.
-        return self._proposal(caller, row, False, request_base_url)
+        shown: Final = self._proposal(caller, row, False, request_base_url)
+        return await self._announced(AlertType.change_request_proposed, shown)
 
     async def _store_edit(
         self, resource_type: str, resource_id: str, made_from: int, team_id: str, author: str, config: SnapshotConfig
@@ -235,7 +245,8 @@ class ChangeRequests:
         row: Final = await self._decidable(caller, proposal_id)
         if isinstance(row, Refusal):
             return row
-        return await self._decide(caller, row, "rejected", note, request_base_url)
+        rejected: Final = await self._decide(caller, row, "rejected", note, request_base_url)
+        return await self._announced(AlertType.change_request_decided, rejected)
 
     @_refuse_when_busy
     async def deploy(
@@ -268,7 +279,9 @@ class ChangeRequests:
                 "note": row.note if note is None else note,
             }
         )
-        return self._proposal(caller, deployed, False, request_base_url)
+        return await self._announced(
+            AlertType.change_request_decided, self._proposal(caller, deployed, False, request_base_url)
+        )
 
     @_refuse_when_busy
     async def history(
@@ -510,6 +523,17 @@ class ChangeRequests:
             return Refusal(status_code=409, detail=f"Change request {row.id} is already decided")
         return self._proposal(caller, row.model_copy(update=updated), False, request_base_url)
 
+    async def _announced(self, alert_type: AlertType, result: Proposal | Refusal) -> Proposal | Refusal:
+        if isinstance(result, Refusal):
+            return result
+        try:
+            await self._alert(alert_type, _alert_text(result))
+        except Exception as e:  # noqa: BLE001  # an alerting outage must not fail a change request that is already saved
+            verbose_proxy_logger.warning(
+                "Failed to send %s alert for change request %s: %s", alert_type.value, result.id, e
+            )
+        return result
+
     async def _shown(
         self, caller: UserAPIKeyAuth, rows: Sequence["VersionRow"], request_base_url: str
     ) -> Sequence[Proposal]:
@@ -576,6 +600,14 @@ def _decision_time() -> datetime:
     # The column keeps milliseconds, so the response matches a later read.
     now: Final = datetime.now(timezone.utc)
     return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
+def _alert_text(proposal: Proposal) -> str:
+    actor: Final = proposal.decided_by or proposal.created_by
+    return (
+        f"Change request {proposal.id} to {proposal.resource_type} {proposal.resource_id} "
+        f"from team {proposal.team_id} was {proposal.status} by {actor}"
+    )
 
 
 def _admin_only(action: str) -> Refusal:
