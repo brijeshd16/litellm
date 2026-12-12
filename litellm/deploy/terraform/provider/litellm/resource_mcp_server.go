@@ -202,6 +202,7 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 			"allowed_tools": {
 				Type:        schema.TypeList,
 				Optional:    true,
+				Computed:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "List of tool names allowed to be called on this MCP server",
 			},

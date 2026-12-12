@@ -228,7 +228,7 @@ When the upstream URL, issuer, or authentication type changes, Terraform resends
 * `aws_role_name` - (Optional) AWS IAM role ARN to assume via STS for `aws_sigv4` authentication.
 * `aws_session_name` - (Optional) Session name passed to STS AssumeRole when `aws_role_name` is set.
 * `mcp_access_groups` - (Optional) List of access groups that can use this MCP server.
-* `allowed_tools` - (Optional) List of tool names exposed by this MCP server. Returned by the proxy and tracked for drift. Removing or emptying it clears the allowlist on the proxy.
+* `allowed_tools` - (Optional) List of tool names exposed by this MCP server. Returned by the proxy and tracked for drift. When omitted, values already stored on the proxy are preserved across updates and provider upgrades. Set `allowed_tools = []` to clear the allowlist on the proxy.
 * `command` - (Optional) Command to run for stdio transport.
 * `args` - (Optional) List of arguments for the command (stdio transport only). Do not pass secrets as arguments; args are shown in plans, stored unencrypted in state, and visible in the server's process list.
 * `env` - (Optional, Sensitive) Map of environment variables for the command (stdio transport only). Hidden from plan output but still stored unencrypted in state; secure your state backend when configuring tokens here.

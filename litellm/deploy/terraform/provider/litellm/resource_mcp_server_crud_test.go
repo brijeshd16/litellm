@@ -825,7 +825,8 @@ func TestMCPServerAWSSigV4AndAllowedToolsUpdateSemantics(t *testing.T) {
 	cases := []string{
 		"unrelated_description",
 		"update_allowed_tools",
-		"remove_allowed_tools",
+		"omit_allowed_tools_preserves_remote",
+		"clear_allowed_tools",
 		"change_aws_region_name",
 		"clear_aws_role_name",
 		"rotate_aws_secret_access_key",
@@ -869,8 +870,11 @@ func TestMCPServerAWSSigV4AndAllowedToolsUpdateSemantics(t *testing.T) {
 				nextConfig["description"] = "updated"
 			case "update_allowed_tools":
 				nextConfig["allowed_tools"] = []interface{}{"ws___WebSearch", "ws___Fetch"}
-			case "remove_allowed_tools":
+			case "omit_allowed_tools_preserves_remote":
 				delete(nextConfig, "allowed_tools")
+				nextConfig["description"] = "upgrade-safe update"
+			case "clear_allowed_tools":
+				nextConfig["allowed_tools"] = []interface{}{}
 			case "change_aws_region_name":
 				nextConfig["aws_region_name"] = "us-west-2"
 			case "clear_aws_role_name":
@@ -961,13 +965,20 @@ func TestMCPServerAWSSigV4AndAllowedToolsUpdateSemantics(t *testing.T) {
 				if hasCreds {
 					t.Errorf("allowed_tools-only update must omit credentials, got %v", creds)
 				}
-			case "remove_allowed_tools":
+			case "omit_allowed_tools_preserves_remote":
+				if _, present := updated["allowed_tools"]; present {
+					t.Errorf("omitting allowed_tools must preserve remote allowlist, got %v", updated["allowed_tools"])
+				}
+				if hasCreds {
+					t.Errorf("omitting allowed_tools must omit credentials, got %v", creds)
+				}
+			case "clear_allowed_tools":
 				gotTools, present := updated["allowed_tools"]
 				if !present {
-					t.Fatal("removing allowed_tools must send explicit empty list, not omit")
+					t.Fatal("clearing allowed_tools with [] must send explicit empty list, not omit")
 				}
 				if list, ok := gotTools.([]interface{}); !ok || len(list) != 0 {
-					t.Errorf("removing allowed_tools sent %v, want []", gotTools)
+					t.Errorf("clearing allowed_tools sent %v, want []", gotTools)
 				}
 			case "change_aws_region_name":
 				if !hasCreds || len(creds) != 1 || creds["aws_region_name"] != "us-west-2" {
