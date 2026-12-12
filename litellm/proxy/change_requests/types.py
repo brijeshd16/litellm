@@ -25,11 +25,17 @@ class ToDeploy(NamedTuple):
     decided_at: datetime
 
 
+# interface-ok: the OpenAPI description of the POST /v1/change_requests body
 class ProposeRequest(BaseModel):
+    """A team's proposed change. No resource_id proposes a create; a null change proposes a delete. team_id names the
+    team to propose for, which only a dashboard session may do and whose user must be on it; any other key proposes
+    for its own team."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     resource_type: Literal["agent"]
     resource_id: str | None = None
+    team_id: str | None = None
     change: Mapping[str, JsonValue] | None = None
 
 

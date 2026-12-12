@@ -10,6 +10,7 @@ import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/rol
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
 import AgentChangeQueue from "./AgentChangeQueue";
+import { canProposeRole } from "./agent_change_requests";
 import { useChangeRequests } from "@/app/(dashboard)/hooks/changeRequests/useChangeRequests";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
@@ -117,7 +118,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[] | null>(null);
   const [healthyAgents, setHealthyAgents] = useState<Agent[] | null>(null);
-  const [isAddModalVisible, setIsAddModalVisible] = useState(false);
+  const [openForm, setOpenForm] = useState<"create" | "propose" | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isHealthCheckLoading, setIsHealthCheckLoading] = useState(false);
@@ -129,6 +130,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
   const isAdmin = userRole ? isAdminRole(userRole) : false;
   const isAdminTier = isProxyAdminTierRole(userRole ?? "");
   const { proposals: queuedProposals, reload: reloadQueue } = useChangeRequests(accessToken, isAdminTier, "proposed");
+  const { proposals: ownProposals } = useChangeRequests(accessToken, canProposeRole(userRole));
+  const canPropose = ownProposals !== null && (teams?.length ?? 0) > 0;
 
   useEffect(() => {
     let cancelled = false;
@@ -211,15 +214,16 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
     }
   };
 
+  const formAllowed = openForm === "propose" ? canPropose : isAdmin;
+  if (openForm && !formAllowed) {
+    setOpenForm(null);
+  }
+
   const handleAddAgent = () => {
     if (selectedAgentId) {
       setSelectedAgentId(null);
     }
-    setIsAddModalVisible(true);
-  };
-
-  const handleCloseModal = () => {
-    setIsAddModalVisible(false);
+    setOpenForm(canPropose ? "propose" : "create");
   };
 
   const handleDecision = (deployed?: ChangeRequest) => {
@@ -295,6 +299,15 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
         />
       )}
 
+      {canPropose && (
+        <div>
+          <Button onClick={handleAddAgent} disabled={!accessToken}>
+            <Plus />
+            {t("agents.panel.proposeAgent")}
+          </Button>
+        </div>
+      )}
+
       {selectedAgentId ? (
         <AgentInfoView
           agentId={selectedAgentId}
@@ -319,13 +332,16 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
         />
       )}
 
-      <AddAgentForm
-        visible={isAddModalVisible}
-        onClose={handleCloseModal}
-        accessToken={accessToken}
-        onSuccess={handleSuccess}
-        teams={teams}
-      />
+      {openForm && (
+        <AddAgentForm
+          visible
+          onClose={() => setOpenForm(null)}
+          accessToken={accessToken}
+          onSuccess={handleSuccess}
+          teams={teams}
+          proposeMode={openForm === "propose"}
+        />
+      )}
 
       {agentToDelete && (
         <AlertDialog

@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
 import type { Agent } from "@/components/agents/types";
 import * as networking from "@/components/networking";
+import type { Team } from "@/components/key_team_helpers/key_list";
 
 vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
@@ -14,8 +15,12 @@ vi.mock("@/components/networking", async (importOriginal) => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
   listChangeRequestsCall: vi.fn().mockResolvedValue(null),
+  proposeAgentChangeCall: vi.fn(),
+  getGuardrailsList: vi.fn(async () => ({ guardrails: [] })),
   decideChangeRequestCall: vi.fn().mockResolvedValue({}),
 }));
+
+const team = { team_id: "team-1", team_alias: "Platform" } as Team;
 
 const render = (ui: React.ReactElement) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -428,24 +433,25 @@ describe("AgentsPanel", () => {
     });
   });
 
+  const proposal = (id: string, name: string, createdBy: string) => ({
+    id,
+    resource_type: "agent",
+    resource_id: `agent-${id}`,
+    made_from: 0,
+    is_create: true,
+    out_of_date: false,
+    status: "proposed" as const,
+    version: null,
+    config: { agent_name: name },
+    team_id: "team-1",
+    created_by: createdBy,
+    decided_by: null,
+    note: null,
+    created_at: "2026-12-01T10:00:00Z",
+    decided_at: null,
+  });
+
   it("should list the proposed agent changes for an admin when change requests are on", async () => {
-    const proposal = (id: string, name: string, createdBy: string) => ({
-      id,
-      resource_type: "agent",
-      resource_id: `agent-${id}`,
-      made_from: 0,
-      is_create: true,
-      out_of_date: false,
-      status: "proposed" as const,
-      version: null,
-      config: { agent_name: name },
-      team_id: "team-1",
-      created_by: createdBy,
-      decided_by: null,
-      note: null,
-      created_at: "2026-12-01T10:00:00Z",
-      decided_at: null,
-    });
     vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([
       proposal("one", "refund-bot", "alice"),
       proposal("two", "invoice-bot", "bob"),
@@ -881,5 +887,76 @@ describe("AgentsPanel", () => {
     render(<AgentsPanel accessToken="test-token" userRole="Internal Viewer" />);
 
     expect(networking.listChangeRequestsCall).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no teams", []],
+    ["teams that have not loaded", null],
+  ])("should not offer a team member without a team (%s) a proposal they cannot make", async (_name, teams) => {
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+
+    render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={teams} />);
+
+    await waitFor(() => {
+      expect(networking.listChangeRequestsCall).toHaveBeenCalled();
+    });
+    expect(screen.queryByRole("button", { name: "Propose New Agent" })).not.toBeInTheDocument();
+  });
+
+  it("closes an open proposal when the member loses their last team", async () => {
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+    const user = userEvent.setup();
+    const { rerender } = render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
+    await user.click(await screen.findByRole("button", { name: "Propose New Agent" }));
+    expect(await screen.findByRole("dialog", { name: "Propose New Agent" })).toBeInTheDocument();
+
+    rerender(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[]} />);
+    expect(screen.queryByRole("dialog", { name: "Propose New Agent" })).not.toBeInTheDocument();
+
+    rerender(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
+    expect(screen.queryByRole("dialog", { name: "Propose New Agent" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Propose New Agent" })).toBeVisible();
+  });
+
+  it("keeps a new proposal open on Configure when the previous submission finishes", async () => {
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+    const pending = Promise.withResolvers<networking.ChangeRequest>();
+    vi.mocked(networking.proposeAgentChangeCall).mockReturnValueOnce(pending.promise);
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
+    const open = await screen.findByRole("button", { name: "Propose New Agent" });
+    await user.click(open);
+    await user.type(await screen.findByLabelText("Agent Name"), "first-agent");
+    await user.type(screen.getByLabelText("Display Name"), "First agent");
+    await user.type(screen.getByPlaceholderText("Describe what this agent does..."), "Example");
+    await user.click(screen.getByRole("button", { name: /^Next/ }));
+    await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+    await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(open);
+    await user.type(await screen.findByLabelText("Agent Name"), "second-agent");
+
+    await act(async () => pending.resolve(proposal("one", "first-agent", "alice")));
+    expect(screen.queryByText("Change Proposed")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Agent Name")).toHaveValue("second-agent");
+  });
+
+  it("should offer a team member the proposal controls when change requests are on", async () => {
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+
+    render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
+
+    expect(await screen.findByRole("button", { name: "Propose New Agent" })).toBeInTheDocument();
+    expect(screen.queryByText("Add New Agent")).not.toBeInTheDocument();
+    expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", undefined);
+  });
+
+  it("should show a team member no proposal controls when the proxy answers 404", async () => {
+    render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
+
+    await waitFor(() => {
+      expect(networking.listChangeRequestsCall).toHaveBeenCalled();
+    });
+    expect(screen.queryByRole("button", { name: "Propose New Agent" })).not.toBeInTheDocument();
   });
 });

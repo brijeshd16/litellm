@@ -10,7 +10,7 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.change_requests.agent_config import NEW_AGENT_CONFIG, hidden_agent_changes
 from litellm.proxy.change_requests.types import (
     Proposal,
@@ -121,17 +121,25 @@ class ChangeRequests:
     ) -> Proposal | Refusal:
         if caller.user_role in _VIEW_ONLY_ROLES:
             return Refusal(status_code=403, detail="A view-only user cannot propose a change")
-        if caller.user_id is None or caller.team_id is None:
+        team_id: Final = request.team_id or caller.team_id
+        if caller.user_id is None or team_id is None:
             return Refusal(status_code=403, detail="Proposing a change needs a key that belongs to a user on a team")
-        if _INVALID_TEXT.search(caller.team_id):
+        if caller.team_id not in (team_id, UI_TEAM_ID):
+            return Refusal(
+                status_code=403, detail="Only a dashboard session can propose for a team other than its key's"
+            )
+        if team_id == UI_TEAM_ID or _INVALID_TEXT.search(team_id):
             return Refusal(status_code=400, detail="Pick a team to propose for")
-        team: Final = await self._team_lookup(caller.team_id)
-        if team is None or not is_team_member(caller, team):
-            return Refusal(status_code=403, detail="Proposing a change needs a key whose user is on the key's team")
+        team: Final = await self._team_lookup(team_id)
+        if team is None:
+            return Refusal(status_code=400, detail="Pick a team to propose for")
+        if not is_team_member(caller, team):
+            return Refusal(status_code=403, detail="Proposing a change needs a key whose user is on the team")
         if request.resource_id is not None and _INVALID_TEXT.search(request.resource_id):
             return Refusal(status_code=404, detail="Resource not found")
         resource: Final = self._resources[request.resource_type]
-        live: Final = None if request.resource_id is None else await resource.read(caller, request.resource_id)
+        proposer: Final = caller.model_copy(update={"team_id": team_id})
+        live: Final = None if request.resource_id is None else await resource.read(proposer, request.resource_id)
         if isinstance(live, Refusal):
             return live
         if request.change is None and live is None:
@@ -156,7 +164,7 @@ class ChangeRequests:
                 "made_from": 0 if live is None else live.number,
                 "is_create": live is None,
                 "status": "proposed",
-                "team_id": caller.team_id,
+                "team_id": team_id,
                 "created_by": caller.user_id,
                 **({} if config is None else {"config": json.dumps(config)}),
             }
@@ -166,9 +174,7 @@ class ChangeRequests:
         # Only an edit that nests no deeper than the live agent may skip it, so the row stays readable.
         row: Final = (
             await _write(
-                self._store_edit(
-                    request.resource_type, resource_id, live.number, caller.team_id, caller.user_id, config
-                )
+                self._store_edit(request.resource_type, resource_id, live.number, team_id, caller.user_id, config)
             )
             if created is _TOO_DEEP
             and live is not None

@@ -5857,6 +5857,20 @@ export const listChangeRequestsCall = async (
   }
 };
 
+export const proposeAgentChangeCall = async (
+  accessToken: string,
+  proposal: { resourceId?: string; change: Record<string, unknown>; teamId?: string },
+): Promise<ChangeRequest> =>
+  await apiClient.post<ChangeRequest>("/v1/change_requests", {
+    accessToken,
+    body: {
+      resource_type: "agent",
+      resource_id: proposal.resourceId,
+      change: proposal.change,
+      team_id: proposal.teamId,
+    },
+  });
+
 export const decideChangeRequestCall = async (
   accessToken: string,
   proposalId: string,

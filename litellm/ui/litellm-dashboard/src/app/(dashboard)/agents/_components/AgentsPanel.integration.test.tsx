@@ -4,6 +4,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Team } from "@/components/key_team_helpers/key_list";
 import type { Agent } from "@/components/agents/types";
 import * as networking from "@/components/networking";
 
@@ -36,13 +37,15 @@ const proposal = (id: string, resourceId: string, name: string) => ({
   decided_at: null,
 });
 
+const platform = { team_id: "team-1", team_alias: "Platform" } as Team;
+
 describe("AgentsPanel over HTTP", () => {
   const fetchMock = vi.fn();
 
-  const renderPanel = (userRole: string) =>
+  const renderPanel = (userRole: string, teams: Team[] = []) =>
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <AgentsPanel accessToken="tok" userRole={userRole} />
+        <AgentsPanel accessToken="tok" userRole={userRole} teams={teams} />
       </QueryClientProvider>,
     );
   const asked = () => waitFor(() => expect(fetchMock).toHaveBeenCalled());
@@ -69,6 +72,27 @@ describe("AgentsPanel over HTTP", () => {
     await asked();
     await waitFor(() => expect(screen.queryByTestId("skeleton-row")).not.toBeInTheDocument());
     expect(screen.queryByText("Proposed agent changes")).not.toBeInTheDocument();
+  });
+
+  it("offers a team member with a team the proposal controls when the proxy lists their proposals", async () => {
+    fetchMock.mockResolvedValue(jsonResponse([]));
+
+    renderPanel("Internal User", [platform]);
+
+    expect(await screen.findByRole("button", { name: "Propose New Agent" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["a 404", jsonResponse({ detail: "Not Found" }, 404)],
+    ["a 500", jsonResponse({ detail: "boom" }, 500)],
+  ])("hides every proposal control from a team member when the proxy answers %s", async (_name, response) => {
+    fetchMock.mockResolvedValue(response);
+
+    renderPanel("Internal User", [platform]);
+
+    await asked();
+    await waitFor(() => expect(screen.queryByTestId("skeleton-row")).not.toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "Propose New Agent" })).not.toBeInTheDocument();
   });
 
   it("shows the queue, but not what each change is, while the live agents fail to load", async () => {

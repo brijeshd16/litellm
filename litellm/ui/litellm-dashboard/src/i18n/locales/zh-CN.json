@@ -762,6 +762,7 @@
         "description": "智能体可以使用虚拟密钥进行认证，也可以通过 JWT 使用受信任的身份提供商进行认证。请在添加或编辑智能体时配置身份绑定。JWT 认证无需虚拟密钥。"
       },
       "addAgent": "添加智能体",
+      "proposeAgent": "提议添加智能体",
       "deleteDialog": {
         "title": "删除智能体",
         "description": "确定删除智能体 {{name}} 吗？此操作无法撤销。",
@@ -862,7 +863,8 @@
         "governance": "治理",
         "agentManagement": "智能体管理",
         "ready": "就绪",
-        "ariaLabel": "智能体创建步骤"
+        "ariaLabel": "智能体创建步骤",
+        "proposalAriaLabel": "智能体提议步骤"
       },
       "agentType": {
         "custom": "自定义／其他"
@@ -871,6 +873,8 @@
         "noAccessToken": "没有可用的访问令牌，请重新登录。",
         "selectExistingKey": "请选择要分配的现有密钥",
         "buildFailed": "构建智能体数据失败",
+        "proposeFailedWithError": "提交智能体提议失败：{{error}}",
+        "proposeFailed": "提交智能体提议失败",
         "createFailedWithError": "创建智能体失败：{{error}}",
         "createFailed": "创建智能体失败"
       },
@@ -979,7 +983,12 @@
           }
         },
         "typeSettings": "{{type}} 设置",
-        "enterField": "请输入 {{field}}"
+        "enterField": "请输入 {{field}}",
+        "team": {
+          "label": "团队",
+          "placeholder": "选择团队",
+          "required": "请选择要代表的团队"
+        }
       },
       "assignKey": {
         "agentNameFallback": "your-agent",
@@ -1010,6 +1019,8 @@
       },
       "ready": {
         "title": "智能体已创建！",
+        "proposedTitle": "已提交变更提议",
+        "proposedHint": "管理员会在变更生效前进行审核。",
         "keyAssigned": "密钥 <alias/> 已分配给此智能体。",
         "entraConfigured": "Microsoft Entra ID 已配置，请发送经过认证的智能体请求以验证连接。",
         "noKey": "未分配密钥，可在虚拟密钥页面创建。"
@@ -1017,11 +1028,14 @@
       "dialog": {
         "logoLabel": "智能体",
         "title": "添加智能体",
+        "proposeTitle": "提议添加智能体",
         "back": "返回",
         "cancel": "取消",
         "next": "下一步",
         "creating": "正在创建...",
+        "proposing": "正在提交提议...",
         "create": "创建智能体",
+        "propose": "提交提议",
         "done": "完成"
       }
     }

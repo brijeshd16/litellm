@@ -8,7 +8,7 @@ from starlette.routing import Match
 from starlette.types import Scope
 
 from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import get_team_object
+from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.change_requests.agent_resource import AgentResource
 from litellm.proxy.change_requests.engine import ChangeRequests
@@ -57,9 +57,12 @@ Caller: TypeAlias = Annotated[UserAPIKeyAuth, Depends(_caller)]
 async def _team(team_id: str) -> LiteLLM_TeamTable | None:
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    return await get_team_object(
-        team_id, prisma_client, user_api_key_cache, proxy_logging_obj=proxy_logging_obj, check_db_only=True
-    )
+    try:
+        return await get_team_object(
+            team_id, prisma_client, user_api_key_cache, proxy_logging_obj=proxy_logging_obj, check_db_only=True
+        )
+    except TeamNotFoundError:
+        return None
 
 
 def _engine() -> ChangeRequests:

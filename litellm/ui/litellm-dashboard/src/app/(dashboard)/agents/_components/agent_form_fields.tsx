@@ -45,6 +45,7 @@ interface AgentFormFieldsProps {
   panels: CollapsiblePanelsState;
   showAgentName?: boolean;
   visiblePanels?: string[];
+  streamingOnly?: boolean;
 }
 
 const SkillsFieldArray = () => {
@@ -219,9 +220,16 @@ const StaticHeadersFieldArray = () => {
   );
 };
 
-const AgentFormFields: React.FC<AgentFormFieldsProps> = ({ panels, showAgentName = true, visiblePanels }) => {
+const AgentFormFields: React.FC<AgentFormFieldsProps> = ({
+  panels,
+  showAgentName = true,
+  visiblePanels,
+  streamingOnly = false,
+}) => {
   const { t } = useTranslation();
   const shouldShow = (key: string) => !visiblePanels || visiblePanels.includes(key);
+  const capabilities = AGENT_FORM_CONFIG.capabilities.fields;
+  const visibleCapabilities = streamingOnly ? capabilities.filter((field) => field.name === "streaming") : capabilities;
 
   return (
     <>
@@ -318,7 +326,7 @@ const AgentFormFields: React.FC<AgentFormFieldsProps> = ({ panels, showAgentName
             title={t(AGENT_FORM_CONFIG.capabilities.titleKey)}
             panels={panels}
           >
-            {AGENT_FORM_CONFIG.capabilities.fields.map((field) => (
+            {visibleCapabilities.map((field) => (
               <AgentFormField key={field.name} name={field.name} label={t(field.labelKey)}>
                 {({ value, onChange, ref, ...control }) => (
                   <Switch {...control} inputRef={ref} checked={value === true} onCheckedChange={onChange} />

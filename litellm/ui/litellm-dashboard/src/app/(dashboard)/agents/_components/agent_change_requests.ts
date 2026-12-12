@@ -101,3 +101,30 @@ export const proposalAgentName = (proposal: ChangeRequest, live: { agent_name?: 
   const liveName = typeof live?.agent_name === "string" ? live.agent_name : "";
   return proposedName || liveName || proposal.resource_id;
 };
+
+export const canProposeRole = (role: string | undefined): boolean =>
+  role === "Internal User" || role === "internal_user";
+
+const MERGED_FIELDS: readonly ProposableField[] = ["litellm_params", "agent_card_params"];
+
+const dropUnset = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.length > 0 ? value.map(dropUnset) : undefined;
+  if (value !== null && typeof value === "object") {
+    const kept = Object.entries(value)
+      .map(([key, child]) => [key, dropUnset(child)] as const)
+      .filter(([, child]) => child !== undefined);
+    return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+  }
+  return value === "" || value === false || value === null ? undefined : value;
+};
+
+export const proposalChange = (payload: Record<string, unknown>, live?: LiveAgent): Record<string, unknown> =>
+  Object.fromEntries(
+    PROPOSABLE_FIELDS.filter((field) => field in payload).flatMap((field) => {
+      if (!live) return [[field, payload[field]]];
+      const edited = MERGED_FIELDS.includes(field)
+        ? { ...(live[field] as Record<string, unknown>), ...(payload[field] as Record<string, unknown>) }
+        : payload[field];
+      return sameValue(dropUnset(live[field]), dropUnset(edited)) ? [] : [[field, edited]];
+    }),
+  );

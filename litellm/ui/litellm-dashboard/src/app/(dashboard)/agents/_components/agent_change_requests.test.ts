@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ChangeRequest } from "@/components/networking";
 
-import { diffProposal, proposalAgentName, proposalKind } from "./agent_change_requests";
+import { canProposeRole, diffProposal, proposalAgentName, proposalChange, proposalKind } from "./agent_change_requests";
 
 const proposal = (overrides: Partial<ChangeRequest> = {}): ChangeRequest => ({
   id: "cr-1",
@@ -196,5 +196,92 @@ describe("proposalAgentName", () => {
     );
     expect(proposalAgentName(proposal({ config: null }), { agent_name: "billing-bot" })).toBe("billing-bot");
     expect(proposalAgentName(proposal({ config: null }), undefined)).toBe("agent-1");
+  });
+});
+
+describe("proposalChange", () => {
+  const form = {
+    agent_name: "billing-bot",
+    agent_card_params: { name: "Billing" },
+    litellm_params: { model: "gpt-4o" },
+    team_id: "team-1",
+    object_permission: { models: ["gpt-4o"] },
+    tpm_limit: 100,
+    identity: null,
+  };
+
+  it("sends a new agent's proposable fields and nothing an admin owns", () => {
+    expect(proposalChange(form)).toEqual({
+      agent_name: "billing-bot",
+      agent_card_params: { name: "Billing" },
+      litellm_params: { model: "gpt-4o" },
+    });
+  });
+
+  it("sends an update's changed fields only", () => {
+    const live = {
+      agent_name: "billing-bot",
+      agent_card_params: { name: "Billing" },
+      litellm_params: { model: "gpt-4" },
+    };
+
+    expect(proposalChange(form, live)).toEqual({ litellm_params: { model: "gpt-4o" } });
+  });
+
+  it("keeps the live keys the form does not show when it proposes a change to the params", () => {
+    const live = {
+      agent_name: "billing-bot",
+      agent_card_params: { name: "Billing" },
+      litellm_params: { model: "gpt-4", guardrails: ["pii"], api_key: "REDACTED_BY_LITELM" },
+    };
+
+    expect(proposalChange(form, live)).toEqual({
+      litellm_params: { model: "gpt-4o", guardrails: ["pii"], api_key: "REDACTED_BY_LITELM" },
+    });
+  });
+
+  it("does not propose a card the form only normalised", () => {
+    const live = { agent_name: "billing-bot", agent_card_params: { name: "Billing", description: "Bills" } };
+    const normalised = {
+      agent_name: "billing-bot",
+      agent_card_params: {
+        name: "Billing",
+        description: "Bills",
+        url: "",
+        capabilities: { streaming: false },
+        skills: [],
+      },
+    };
+
+    expect(proposalChange(normalised, live)).toEqual({});
+  });
+
+  it("proposes the whole card, with the live keys, when the user edits it", () => {
+    const live = { agent_card_params: { name: "Billing", securitySchemes: { key: {} }, skills: [{ id: "pay" }] } };
+    const edited = { agent_card_params: { name: "Billing", description: "New", skills: [{ id: "pay" }] } };
+
+    expect(proposalChange(edited, live)).toEqual({
+      agent_card_params: { name: "Billing", description: "New", securitySchemes: { key: {} }, skills: [{ id: "pay" }] },
+    });
+  });
+
+  it("sends nothing when the form matches the live agent", () => {
+    const live = {
+      agent_name: "billing-bot",
+      agent_card_params: { name: "Billing" },
+      litellm_params: { model: "gpt-4o" },
+    };
+
+    expect(proposalChange(form, live)).toEqual({});
+  });
+});
+
+describe("canProposeRole", () => {
+  it("is true for an internal user and false for admins and view-only users", () => {
+    expect(canProposeRole("Internal User")).toBe(true);
+    expect(canProposeRole("internal_user")).toBe(true);
+    expect(canProposeRole("Internal Viewer")).toBe(false);
+    expect(canProposeRole("proxy_admin")).toBe(false);
+    expect(canProposeRole(undefined)).toBe(false);
   });
 });
