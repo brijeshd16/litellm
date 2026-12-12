@@ -4,9 +4,9 @@ import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components
 import React, { useState, useEffect } from "react";
 import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { getAgentsList, deleteAgentCall } from "@/components/networking";
+import { type ChangeRequest, getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
 import AgentChangeQueue from "./AgentChangeQueue";
@@ -25,18 +25,94 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { diffProposal } from "./agent_change_requests";
 
 interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  userId?: string | null;
+  isViewOnly?: boolean;
   teams?: Team[] | null;
+}
+
+const DEPLOY_RETRY_DELAYS_MS = [500, 1500, 3000, 5000];
+const DEPLOY_WINDOW_MS = DEPLOY_RETRY_DELAYS_MS.reduce((sum, delay) => sum + delay, 0);
+
+interface Deployment {
+  proposal: ChangeRequest;
+  attempt: number;
+  retryAt: number;
+  confirmed?: { agent: Agent | null; expiresAt: number };
+}
+
+interface AgentRefresh {
+  healthCheck: boolean;
+  deployments: Map<string, Deployment>;
+  timer?: number;
 }
 
 interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+// The agent list overwrites is_public, so it cannot confirm the stored value.
+const forListComparison = (config: Record<string, unknown>) => {
+  const params = config.litellm_params;
+  if (!params || typeof params !== "object" || !("is_public" in params)) return config;
+  const { is_public: _visibility, ...rest } = params;
+  return { ...config, litellm_params: rest };
+};
+
+// Different workers can confirm different deployments. Keep each confirmed row
+// (or deletion) through the retry window, even if the next worker still lags.
+const reconcileDeployments = (deployments: Map<string, Deployment>, agents: Agent[]) => {
+  if (!deployments.size) return agents;
+  const rows = new Map(agents.map((agent) => [agent.agent_id, agent]));
+  const now = Date.now();
+  const waiting = Array.from(deployments.values()).some((deployment) => !deployment.confirmed);
+  for (const [id, deployment] of deployments) {
+    const { confirmed, proposal } = deployment;
+    const agent = rows.get(id);
+    if (confirmed && !waiting && now >= confirmed.expiresAt) {
+      deployments.delete(id);
+    } else if (!awaitingDeployment(proposal, agent)) {
+      deployment.confirmed ??= { agent: agent ?? null, expiresAt: now + DEPLOY_WINDOW_MS };
+    } else if (confirmed) {
+      if (confirmed.agent) rows.set(id, confirmed.agent);
+      else rows.delete(id);
+    }
+  }
+  return Array.from(rows.values());
+};
+
+const nextDeploymentRetry = (deployments: Map<string, Deployment>) => {
+  const now = Date.now();
+  let retryAt = Infinity;
+  for (const [id, deployment] of deployments) {
+    if (deployment.confirmed) continue;
+    if (deployment.retryAt <= now) {
+      const delay = DEPLOY_RETRY_DELAYS_MS[deployment.attempt++];
+      if (delay === undefined) {
+        deployments.delete(id);
+        continue;
+      }
+      deployment.retryAt = now + delay;
+    }
+    retryAt = Math.min(retryAt, deployment.retryAt);
+  }
+  return retryAt - now;
+};
+
+const awaitingDeployment = (proposal: ChangeRequest, agent?: Agent): boolean => {
+  if (proposal.config === null) return !!agent;
+  if (!agent) return true;
+  if (proposal.is_create) return false;
+  return diffProposal(forListComparison(proposal.config), forListComparison(agent)).some(
+    ({ field, hidden }) => !hidden && field !== "static_headers" && field !== "extra_headers",
+  );
+};
+
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId, isViewOnly, teams }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[] | null>(null);
@@ -48,6 +124,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
   const [agentToDelete, setAgentToDelete] = useState<{ id: string; name: string } | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
+  const activeRefresh = React.useRef<AgentRefresh | null>(null);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
   const isAdminTier = isProxyAdminTierRole(userRole ?? "");
@@ -55,6 +132,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
 
   useEffect(() => {
     let cancelled = false;
+    const initial: AgentRefresh = { healthCheck: false, deployments: new Map() };
+    activeRefresh.current = initial;
     const loadForToken = async () => {
       if (!accessToken) {
         setAgentsList([]);
@@ -64,12 +143,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
       setIsLoading(true);
       try {
         const response: AgentsResponse = await getAgentsList(accessToken, false);
-        if (!cancelled) {
+        if (activeRefresh.current === initial) {
           setAgentsList(response.agents || []);
         }
       } catch (error) {
         console.error("Error fetching agents:", error);
-        if (!cancelled) {
+        if (activeRefresh.current === initial) {
           setAgentsList(null);
         }
       } finally {
@@ -81,20 +160,42 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     loadForToken();
     return () => {
       cancelled = true;
+      window.clearTimeout(activeRefresh.current?.timer);
+      activeRefresh.current = null;
     };
   }, [accessToken]);
 
-  const refetchAgents = async (healthCheck: boolean) => {
-    if (!accessToken) {
-      return;
-    }
+  const refetchAgents = async (healthCheck: boolean, deployed?: ChangeRequest) => {
+    if (!accessToken || !activeRefresh.current) return;
+    window.clearTimeout(activeRefresh.current.timer);
+    const { deployments } = activeRefresh.current;
+    if (deployed) deployments.set(deployed.resource_id, { proposal: deployed, attempt: 0, retryAt: 0 });
+    const refresh: AgentRefresh = { healthCheck, deployments };
+    activeRefresh.current = refresh;
+
     try {
-      if (!healthCheck || queuedProposals) {
-        const live: AgentsResponse = await getAgentsList(accessToken, false);
-        setAgentsList(live.agents || []);
+      if (healthCheck && !queuedProposals && !deployments.size) {
+        const healthy = await getAgentsList(accessToken, true);
+        if (activeRefresh.current === refresh) setHealthyAgents(healthy.agents || []);
+        return;
       }
-      const healthy: AgentsResponse | null = healthCheck ? await getAgentsList(accessToken, true) : null;
-      setHealthyAgents(healthy ? healthy.agents || [] : null);
+      const live = await getAgentsList(accessToken, false).catch((error) => {
+        console.error("Error fetching agents:", error);
+        return null;
+      });
+      if (activeRefresh.current !== refresh) return;
+      const agents = live && reconcileDeployments(deployments, live.agents);
+      const retryIn = nextDeploymentRetry(deployments);
+      if (Number.isFinite(retryIn)) {
+        refresh.timer = window.setTimeout(() => refetchAgents(healthCheck), retryIn);
+        return;
+      }
+      if (!agents) return;
+      setAgentsList(agents);
+      const healthy = healthCheck ? await getAgentsList(accessToken, true) : null;
+      if (activeRefresh.current !== refresh) return;
+      const healthyIds = healthy && new Set(healthy.agents.map((agent) => agent.agent_id));
+      setHealthyAgents(healthyIds ? agents.filter((agent) => healthyIds.has(agent.agent_id)) : null);
     } catch (error) {
       console.error("Error fetching agents:", error);
     }
@@ -121,6 +222,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     setIsAddModalVisible(false);
   };
 
+  const handleDecision = (deployed?: ChangeRequest) => {
+    if (!activeRefresh.current) return;
+    reloadQueue();
+    return refetchAgents(activeRefresh.current.healthCheck, deployed);
+  };
+
   const handleSuccess = () => {
     reloadQueue();
     return refetchAgents(healthCheckEnabled);
@@ -136,6 +243,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     setIsDeleting(true);
     try {
       await deleteAgentCall(accessToken, agentToDelete.id);
+      activeRefresh.current?.deployments.delete(agentToDelete.id);
       toast.success(t("agents.panel.toasts.deleted", { name: agentToDelete.name }));
       await handleSuccess();
     } catch (error) {
@@ -176,12 +284,24 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         </div>
       )}
 
-      {queuedProposals && !selectedAgentId && <AgentChangeQueue proposals={queuedProposals} agents={agentsList} />}
+      {queuedProposals && !selectedAgentId && (
+        <AgentChangeQueue
+          proposals={queuedProposals}
+          agents={agentsList}
+          accessToken={accessToken}
+          userId={userId}
+          canDecide={isProxyAdminRole(userRole ?? "") && !isViewOnly}
+          onDecided={handleDecision}
+        />
+      )}
 
       {selectedAgentId ? (
         <AgentInfoView
           agentId={selectedAgentId}
-          onUpdated={handleSuccess}
+          onUpdated={() => {
+            activeRefresh.current?.deployments.delete(selectedAgentId);
+            return handleSuccess();
+          }}
           onClose={() => setSelectedAgentId(null)}
           accessToken={accessToken}
           isAdmin={isAdmin}

@@ -609,6 +609,15 @@
         "update": "Update",
         "delete": "Delete"
       },
+      "decide": {
+        "deploy": "Deploy",
+        "reject": "Reject",
+        "confirmReject": "Confirm rejection",
+        "noteLabel": "Note for {{name}}",
+        "deployed": "Deployed {{name}}",
+        "rejected": "Rejected the change to {{name}}",
+        "failed": "Could not decide the change to {{name}}"
+      },
       "outOfDate": "Out of date",
       "review": "Review {{name}}",
       "reviewShort": "Review",

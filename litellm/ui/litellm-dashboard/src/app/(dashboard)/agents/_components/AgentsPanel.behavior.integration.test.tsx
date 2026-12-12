@@ -1,5 +1,6 @@
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { effectiveSessionRole, isViewOnlySessionRole } from "@/utils/roles";
 import { act, render as renderBare, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -13,6 +14,7 @@ vi.mock("@/components/networking", async (importOriginal) => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
   listChangeRequestsCall: vi.fn().mockResolvedValue(null),
+  decideChangeRequestCall: vi.fn().mockResolvedValue({}),
 }));
 
 const render = (ui: React.ReactElement) => {
@@ -455,6 +457,415 @@ describe("AgentsPanel", () => {
     expect(screen.getByText("refund-bot")).toBeInTheDocument();
     expect(screen.getByText("invoice-bot")).toBeInTheDocument();
     expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", "proposed");
+  });
+
+  describe("deciding a proposal", () => {
+    const liveAgent = { ...refundBot, agent_name: "billing-bot" };
+    const proposalBy = (createdBy: string) => ({
+      id: "cr-1",
+      resource_type: "agent",
+      resource_id: "agent-1",
+      made_from: 1,
+      is_create: false,
+      out_of_date: false,
+      status: "proposed" as const,
+      version: null,
+      config: { agent_name: "refund-bot" },
+      live_config: liveAgent,
+      team_id: "team-1",
+      created_by: createdBy,
+      decided_by: null,
+      note: null,
+      created_at: "2026-12-01T10:00:00Z",
+      decided_at: null,
+    });
+    const review = async (userRole: string, createdBy = "alice", userId = "admin-1") => {
+      vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [liveAgent] });
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([proposalBy(createdBy)]);
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole={userRole} userId={userId} />);
+      await user.click(await screen.findByRole("button", { name: "Review refund-bot" }));
+      return user;
+    };
+
+    it.each(["proxy_admin", "Admin"])("offers Deploy and Reject to the %s on someone else's proposal", async (role) => {
+      await review(role);
+
+      expect(screen.getByRole("button", { name: "Deploy" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Reject" })).toBeInTheDocument();
+    });
+
+    it("lets a proxy_admin_viewer session review but never decide", async () => {
+      vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [liveAgent] });
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([proposalBy("alice")]);
+      const user = userEvent.setup();
+      render(
+        <AgentsPanel
+          accessToken="test-token"
+          userRole={effectiveSessionRole("proxy_admin_viewer")}
+          isViewOnly={isViewOnlySessionRole("proxy_admin_viewer")}
+          userId="viewer-1"
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name: "Review refund-bot" }));
+
+      expect(screen.getByText("agent_name")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    });
+
+    it("never offers an admin a decision on their own proposal", async () => {
+      await review("proxy_admin", "admin-1");
+
+      expect(screen.getByText("agent_name")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    });
+
+    describe("refresh after deploy", () => {
+      beforeEach(() => {
+        vi.mocked(networking.decideChangeRequestCall).mockClear();
+        return () => {
+          vi.useRealTimers();
+        };
+      });
+
+      const openReview = async (
+        isCreate = true,
+        config: networking.ChangeRequest["config"] = { agent_name: "refund-bot" },
+      ) => {
+        const proposal = {
+          ...proposalBy("alice"),
+          is_create: isCreate,
+          made_from: 0,
+          config,
+          live_config: isCreate ? null : refundBot,
+        };
+        vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([proposal]);
+        const { unmount } = render(<AgentsPanel accessToken="test-token" userRole="Admin" userId="admin-1" />);
+        await userEvent.click(await screen.findByRole("button", { name: "Review refund-bot" }));
+        vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+        const list = vi.mocked(networking.getAgentsList).mockClear();
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const user = userEvent.setup();
+        const deploy = () => user.click(screen.getByRole("button", { name: "Deploy" }));
+        return { list, deploy, user, unmount };
+      };
+
+      const advance = async (ms = 60_000) => {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      };
+
+      const openCreates = async (count: number) => {
+        const agents = Array.from({ length: count }, (_, i) => ({
+          ...refundBot,
+          agent_id: `agent-${i}`,
+          agent_name: `bot-${i}`,
+        }));
+        const proposals = agents.map((agent) => ({
+          ...proposalBy("alice"),
+          id: `cr-${agent.agent_id}`,
+          resource_id: agent.agent_id,
+          is_create: true,
+          made_from: 0,
+          config: { agent_name: agent.agent_name },
+          live_config: null,
+        }));
+        const queue = vi.mocked(networking.listChangeRequestsCall).mockResolvedValue(proposals);
+        const view = render(<AgentsPanel accessToken="test-token" userRole="Admin" userId="admin-1" />);
+        await screen.findByRole("button", { name: "Review bot-0" });
+        const list = vi.mocked(networking.getAgentsList).mockClear();
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        const user = userEvent.setup();
+        const click = (name: string) => user.click(screen.getByRole("button", { name }));
+        const decide = async (index: number, deploy = true) => {
+          await click(`Review bot-${index}`);
+          queue.mockResolvedValue(proposals.slice(index + 1));
+          await click(deploy ? "Deploy" : "Reject");
+          if (!deploy) await click("Confirm rejection");
+          await advance(1);
+        };
+        return { agents, list, decide, user, view };
+      };
+
+      it("keeps retrying a missing deployment when another proposal is rejected", async () => {
+        const { agents, list, decide } = await openCreates(2);
+        list
+          .mockResolvedValueOnce({ agents: [] })
+          .mockResolvedValueOnce({ agents: [] })
+          .mockResolvedValue({ agents: [agents[0]] });
+        await decide(0);
+        await decide(1, false);
+        await advance();
+
+        expect(screen.getByRole("cell", { name: "bot-0" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(3);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(2);
+      });
+
+      it("waits for all eight deployments when the latest worker sees only two", async () => {
+        const { agents, list, decide } = await openCreates(8);
+        const delayed = Promise.withResolvers<{ agents: Agent[] }>();
+        list.mockReturnValue(delayed.promise);
+        for (let i = 0; i < 7; i++) {
+          await decide(i);
+        }
+        list.mockResolvedValueOnce({ agents: agents.slice(6) }).mockResolvedValue({ agents });
+        await decide(7);
+        await advance();
+        await act(async () => delayed.resolve({ agents: [agents[0]] }));
+
+        expect(screen.getAllByRole("cell", { name: /^bot-/ })).toHaveLength(8);
+        expect(list).toHaveBeenCalledTimes(9);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(8);
+      });
+
+      it("keeps the remaining retry budget across rejection and a failed list read", async () => {
+        const { list, decide } = await openCreates(2);
+        await decide(0);
+        await advance(2100);
+        expect(list).toHaveBeenCalledTimes(3);
+        list.mockRejectedValueOnce(new Error("list unavailable"));
+        await decide(1, false);
+        await advance();
+
+        expect(list).toHaveBeenCalledTimes(6);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(2);
+      });
+
+      it("keeps confirmed rows when the next deployment reaches a stale worker", async () => {
+        const { agents, list, decide } = await openCreates(2);
+        list.mockResolvedValueOnce({ agents: [agents[0]] }).mockResolvedValue({ agents: [agents[1]] });
+        await decide(0);
+        await decide(1);
+        await advance();
+
+        expect(screen.getAllByRole("cell", { name: /^bot-/ })).toHaveLength(2);
+        expect(list.mock.calls.length).toBeLessThanOrEqual(6);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(2);
+      });
+
+      it("keeps a confirmed agent through the last retry for another missing deployment", async () => {
+        const { agents, list, decide, user } = await openCreates(2);
+        list.mockResolvedValueOnce({ agents: [agents[0]] });
+        await decide(0);
+        await decide(1);
+        await advance();
+
+        expect(screen.getByRole("cell", { name: "bot-0" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(6);
+        await user.click(screen.getByRole("switch"));
+        await advance();
+        await user.click(screen.getByRole("switch"));
+        await advance();
+        expect(screen.queryByRole("cell", { name: "bot-0" })).not.toBeInTheDocument();
+      });
+
+      it("keeps the health filter through a retry interrupted by another decision", async () => {
+        const { agents, list, decide, user } = await openCreates(2);
+        await decide(0);
+        await user.click(screen.getByRole("switch"));
+        await advance(1);
+        await decide(1, false);
+        list.mockImplementation(async (_, healthy) => ({
+          agents: healthy ? [{ ...agents[0], agent_name: "stale-name" }] : agents,
+        }));
+        await advance();
+        expect(screen.getByRole("cell", { name: "bot-0" })).toBeInTheDocument();
+        expect(screen.queryByRole("cell", { name: "bot-1" })).not.toBeInTheDocument();
+        expect(list).toHaveBeenLastCalledWith("test-token", true);
+        expect(list.mock.calls.filter(([, healthy]) => healthy)).toHaveLength(1);
+      });
+
+      it("drops pending deployments and retries when the token changes", async () => {
+        const { list, decide, view } = await openCreates(2);
+        await decide(0);
+        await decide(1);
+        list.mockResolvedValue({ agents: [refundBot] });
+        view.rerender(<AgentsPanel accessToken="other-token" userRole="Admin" userId="admin-2" />);
+        await advance();
+        expect(screen.getByRole("cell", { name: "refund-bot" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(3);
+      });
+
+      it("shows the newly deployed ID when a later worker sees it without repeating the decision", async () => {
+        const { list, deploy } = await openReview();
+        list
+          .mockResolvedValueOnce({ agents: [{ ...refundBot, agent_id: "other", agent_name: "other-bot" }] })
+          .mockResolvedValue({ agents: [refundBot] });
+        await deploy();
+        expect(list).toHaveBeenCalledTimes(1);
+        await advance();
+
+        expect(screen.getByRole("cell", { name: "refund-bot" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it("retries the previous name after a successful rename until the new name appears", async () => {
+        const old = { ...refundBot, agent_name: "old-bot" };
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [old] });
+        const { list, deploy } = await openReview(false);
+        list.mockResolvedValueOnce({ agents: [old] }).mockResolvedValue({ agents: [refundBot] });
+        await deploy();
+        await advance();
+        expect(screen.getByRole("cell", { name: "refund-bot" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it("removes a deployed deletion when the first worker still lists the agent", async () => {
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+        const { list, deploy } = await openReview(false, null);
+        list.mockResolvedValueOnce({ agents: [refundBot] }).mockResolvedValue({ agents: [] });
+        expect(screen.getAllByRole("cell", { name: "refund-bot" })).toHaveLength(2);
+        await deploy();
+        await advance();
+        expect(screen.queryByRole("cell", { name: "refund-bot" })).not.toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ["missing params", undefined, true],
+        ["empty params", {}, false],
+        ["the same model", { model: "current" }, true],
+        ["stored false", { model: "current", is_public: false }, true],
+        ["stored true", { model: "current", is_public: true }, false],
+      ] as const)("accepts the list visibility flag without retrying for %s", async (_, stored, listed) => {
+        const config = { agent_name: refundBot.agent_name };
+        const { list, deploy } = await openReview(false, stored ? { ...config, litellm_params: stored } : config);
+        const agent = { ...refundBot, litellm_params: { ...stored, is_public: listed } };
+        list.mockResolvedValue({ agents: [agent] });
+        await deploy();
+        await advance();
+
+        expect(list).toHaveBeenCalledTimes(1);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([true, false])("still retries a nested edit when the list reports is_public=%s", async (listed) => {
+        const params = { model: "current", is_public: listed, extra_body: { is_public: !listed, retention: null } };
+        const old = { ...refundBot, litellm_params: { ...params, extra_body: { is_public: listed, retention: null } } };
+        const updated = { ...refundBot, litellm_params: params };
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [old] });
+        const { list, deploy } = await openReview(false, {
+          agent_name: old.agent_name,
+          litellm_params: { ...params, is_public: !listed },
+        });
+        list.mockResolvedValueOnce({ agents: [old] }).mockResolvedValue({ agents: [updated] });
+        await deploy();
+        await advance();
+
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it("refreshes a same-name model edit when the first worker still lists the old model", async () => {
+        const old = { ...refundBot, litellm_params: { model: "old-model", is_public: false } };
+        const updated = { ...refundBot, litellm_params: { model: "new-model", is_public: false } };
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [old] });
+        const { list, deploy } = await openReview(false, {
+          agent_name: old.agent_name,
+          litellm_params: { model: "new-model", is_public: true },
+        });
+        list.mockResolvedValueOnce({ agents: [old] }).mockResolvedValue({ agents: [updated] });
+        await deploy();
+        await advance();
+        expect(screen.getByRole("cell", { name: "new-model" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it("bounds reads when the created agent stays missing", async () => {
+        const { list, deploy } = await openReview();
+        await deploy();
+        await advance();
+        expect(list).toHaveBeenCalledTimes(5);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+
+      it("cancels the pending retry on unmount", async () => {
+        const { list, deploy, unmount } = await openReview();
+        await deploy();
+        unmount();
+        await advance();
+        expect(list).toHaveBeenCalledTimes(1);
+      });
+
+      it("ignores a retry that finishes after a newer refresh", async () => {
+        const { list, deploy, user } = await openReview();
+        const delayed = Promise.withResolvers<{ agents: Agent[] }>();
+        list
+          .mockResolvedValueOnce({ agents: [] })
+          .mockReturnValueOnce(delayed.promise)
+          .mockResolvedValue({ agents: [{ ...refundBot, agent_name: "newer-bot" }] });
+        await deploy();
+        await advance();
+        await user.click(screen.getByRole("switch"));
+        await user.click(screen.getByRole("switch"));
+        await act(async () => delayed.resolve({ agents: [refundBot] }));
+        await advance();
+        expect(screen.getByRole("cell", { name: "newer-bot" })).toBeInTheDocument();
+        expect(list).toHaveBeenCalledTimes(5);
+      });
+
+      it.each(["update", "already visible", "failed create", "rejection"])("reads just once for %s", async (kind) => {
+        if (kind === "update") vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+        const { list, deploy, user } = await openReview(kind !== "update");
+        if (kind === "already visible") list.mockResolvedValue({ agents: [refundBot] });
+        if (kind === "failed create")
+          vi.mocked(networking.decideChangeRequestCall).mockRejectedValueOnce(new Error("conflict"));
+        if (kind === "rejection") {
+          await user.click(screen.getByRole("button", { name: "Reject" }));
+          await user.click(screen.getByRole("button", { name: "Confirm rejection" }));
+        } else {
+          await deploy();
+        }
+        await advance();
+        expect(list).toHaveBeenCalledTimes(1);
+        expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it("prevents another decision after success while the queue refresh is pending", async () => {
+      const user = await review("proxy_admin");
+      const refresh = Promise.withResolvers<networking.ChangeRequest[]>();
+      vi.mocked(networking.listChangeRequestsCall).mockReturnValue(refresh.promise);
+      vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+      vi.mocked(networking.decideChangeRequestCall).mockClear();
+
+      await user.click(screen.getByRole("button", { name: "Deploy" }));
+      await waitFor(() => expect(screen.getAllByRole("cell", { name: "refund-bot" })).toHaveLength(2));
+      const toggle = screen.getByRole("button", { name: "Review refund-bot" });
+      await user.click(toggle);
+      await user.click(toggle);
+      await user.click(screen.getByRole("button", { name: "Deploy" }));
+
+      expect(networking.decideChangeRequestCall).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+      await act(async () => refresh.resolve([]));
+      expect(await screen.findByText("No proposed changes.")).toBeInTheDocument();
+    });
+
+    it("reloads the queue and the agents after a decision", async () => {
+      const user = await review("proxy_admin");
+      const queueLoads = vi.mocked(networking.listChangeRequestsCall).mock.calls.length;
+      const agentLoads = vi.mocked(networking.getAgentsList).mock.calls.length;
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+
+      await user.click(screen.getByRole("button", { name: "Deploy" }));
+
+      expect(networking.decideChangeRequestCall).toHaveBeenCalledWith("test-token", "cr-1", {
+        deploy: true,
+        note: undefined,
+      });
+      expect(await screen.findByText("No proposed changes.")).toBeInTheDocument();
+      expect(vi.mocked(networking.listChangeRequestsCall).mock.calls.length).toBeGreaterThan(queueLoads);
+      expect(vi.mocked(networking.getAgentsList).mock.calls.length).toBeGreaterThan(agentLoads);
+    });
   });
 
   it("should render no change-request controls when the proxy answers 404", async () => {

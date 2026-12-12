@@ -1,12 +1,18 @@
 import React from "react";
-import { render, screen, within } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+import { renderWithProviders as render } from "@/../tests/test-utils";
 
 import type { Agent } from "@/components/agents/types";
-import type { ChangeRequest } from "@/components/networking";
+import { decideChangeRequestCall, type ChangeRequest } from "@/components/networking";
 
 import AgentChangeQueue from "./AgentChangeQueue";
+
+vi.mock("@/components/networking", () => ({
+  decideChangeRequestCall: vi.fn(),
+}));
 
 const liveAgent = {
   agent_id: "agent-1",
@@ -55,7 +61,15 @@ const newAgent: Partial<ChangeRequest> = {
 const create = proposal(newAgent);
 
 const queue = (proposals: ChangeRequest[], props: Partial<React.ComponentProps<typeof AgentChangeQueue>> = {}) => (
-  <AgentChangeQueue proposals={proposals} agents={[liveAgent]} {...props} />
+  <AgentChangeQueue
+    proposals={proposals}
+    agents={[liveAgent]}
+    accessToken="test-token"
+    userId="admin-1"
+    canDecide
+    onDecided={vi.fn()}
+    {...props}
+  />
 );
 
 describe("AgentChangeQueue", () => {
@@ -97,9 +111,12 @@ describe("AgentChangeQueue", () => {
     const { rerender } = render(queue([{ ...request, live_config: null }]));
     await user.click(screen.getByRole("button", { name: /^Review / }));
     expect(screen.getByText("Live agent unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
     expect(screen.queryByText("(none)")).not.toBeInTheDocument();
     rerender(queue([request]));
     expect(screen.queryByText("Live agent unavailable")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeEnabled();
   });
 
   it("diffs a new agent against nothing", async () => {
@@ -225,10 +242,14 @@ describe("AgentChangeQueue", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("flags a proposal made from a version the agent has moved past", () => {
+  it("flags an out-of-date proposal and lets the reviewer reject it but not deploy it", async () => {
+    const user = userEvent.setup();
     render(queue([{ ...update, out_of_date: true }]));
 
     expect(screen.getByText("Out of date")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Review billing-bot" }));
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
   });
 
   it("keeps a stale edit labeled as an update after its agent is deleted", () => {
@@ -255,5 +276,47 @@ describe("AgentChangeQueue", () => {
     render(queue([]));
 
     expect(screen.getByText("No proposed changes.")).toBeInTheDocument();
+  });
+
+  it("offers deploy and reject on a proposal someone else made", async () => {
+    const user = userEvent.setup();
+    render(queue([update]));
+
+    await user.click(screen.getByRole("button", { name: "Review billing-bot" }));
+
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeInTheDocument();
+  });
+
+  it("keeps a decision pending when the reviewer reopens the same proposal", async () => {
+    const user = userEvent.setup();
+    let finish!: (result: ChangeRequest) => void;
+    const response = new Promise<ChangeRequest>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(decideChangeRequestCall).mockReturnValueOnce(response);
+    render(queue([update, create]));
+
+    const review = (name: string) => screen.getByRole("button", { name: "Review " + name });
+    await user.click(review("billing-bot"));
+    await user.click(screen.getByRole("button", { name: "Deploy" }));
+    await user.click(review("support-bot"));
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeEnabled();
+    await user.click(review("billing-bot"));
+
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+    await act(async () => finish({ ...update, status: "deployed" }));
+    expect(decideChangeRequestCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers no decision on the admin's own proposal or to a view-only admin", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(queue([update], { userId: "alice" }));
+    await user.click(screen.getByRole("button", { name: "Review billing-bot" }));
+    expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+
+    rerender(queue([update], { canDecide: false }));
+    expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
   });
 });

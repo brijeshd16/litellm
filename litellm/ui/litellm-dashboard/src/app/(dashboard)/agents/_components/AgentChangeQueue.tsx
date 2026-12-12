@@ -9,11 +9,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { displayTimestamp } from "@/i18n/displayDate";
 
+import AgentChangeDecision from "./AgentChangeDecision";
 import { diffProposal, proposalAgentName, proposalKind } from "./agent_change_requests";
 
 interface AgentChangeQueueProps {
   proposals: ChangeRequest[];
   agents: Agent[] | null;
+  accessToken: string | null;
+  userId: string | null | undefined;
+  canDecide: boolean;
+  onDecided: (deployed?: ChangeRequest) => void;
 }
 
 const DiffValue: React.FC<{ label: string; value: unknown }> = ({ label, value }) => {
@@ -64,7 +69,14 @@ const ProposalDiff: React.FC<{ proposal: ChangeRequest; live: ChangeRequest["liv
   );
 };
 
-const AgentChangeQueue: React.FC<AgentChangeQueueProps> = ({ proposals, agents }) => {
+const AgentChangeQueue: React.FC<AgentChangeQueueProps> = ({
+  proposals,
+  agents,
+  accessToken,
+  userId,
+  canDecide,
+  onDecided,
+}) => {
   const { t, i18n } = useTranslation();
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -95,6 +107,7 @@ const AgentChangeQueue: React.FC<AgentChangeQueueProps> = ({ proposals, agents }
                 const live = proposal.live_config;
                 const name = proposalAgentName(proposal, live ?? undefined);
                 const isExpanded = expandedId === proposal.id;
+                const mayDecide = canDecide && proposal.created_by !== userId;
                 return (
                   <React.Fragment key={proposal.id}>
                     <TableRow>
@@ -127,6 +140,15 @@ const AgentChangeQueue: React.FC<AgentChangeQueueProps> = ({ proposals, agents }
                       <TableRow>
                         <TableCell colSpan={5}>
                           <ProposalDiff proposal={proposal} live={live} />
+                          {mayDecide && accessToken && (
+                            <AgentChangeDecision
+                              proposal={proposal}
+                              agentName={name}
+                              liveAvailable={!!live}
+                              accessToken={accessToken}
+                              onDecided={onDecided}
+                            />
+                          )}
                         </TableCell>
                       </TableRow>
                     )}
