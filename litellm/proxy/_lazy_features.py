@@ -90,6 +90,14 @@ def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -
     return _register
 
 
+def _include_component_router(app: "FastAPI", module: object) -> None:
+    """A lazy router can arrive after the component has trimmed the startup routes."""
+    router: Final = _module_router(module)
+    allowed: Final[Callable[[BaseRoute], bool] | None] = getattr(app.state, "component_route_filter", None)
+    if allowed is None or all(allowed(route) for route in router.routes):
+        app.include_router(router)
+
+
 def _include_skill_hub(app: "FastAPI", module: object) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_submissions import router
     from litellm.proxy.discovery_endpoints.skill_scanning import router as scan_router
@@ -147,6 +155,12 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="agents",
         module_path="litellm.proxy.agent_endpoints.endpoints",
         path_prefixes=("/v1/agents", "/agents", "/agent/"),
+    ),
+    LazyFeature(
+        name="change_requests",
+        module_path="litellm.proxy.change_requests.routes",
+        path_prefixes=("/v1/change_requests",),
+        register_fn=_include_component_router,
     ),
     LazyFeature(
         name="gemini_agents",
