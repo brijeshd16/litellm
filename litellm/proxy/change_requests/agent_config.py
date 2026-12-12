@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
 from typing import Final, TypeAlias
@@ -10,8 +10,21 @@ from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_LITELLM_PARAM_KEYS
 from litellm.proxy.agent_endpoints.identity import LEGACY_IDENTITY_MESSAGE, has_legacy_identity
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig
-from litellm.types.agents import AgentObjectPermission, AgentResponse, PatchAgentRequest
-from litellm.types.proxy.agent_identity import AgentIdentityBinding, identity_config_model
+from litellm.types.agents import (
+    AgentKillSwitchApiKeyAuth,
+    AgentKillSwitchBasicAuth,
+    AgentKillSwitchBearerAuth,
+    AgentKillSwitchConfig,
+    AgentObjectPermission,
+    AgentResponse,
+    PatchAgentRequest,
+)
+from litellm.types.proxy.agent_identity import (
+    AgentIdentityBinding,
+    EntraIdentityConfig,
+    OktaIdentityConfig,
+    identity_config_model,
+)
 
 PROPOSABLE_FIELDS: Final = frozenset(
     ("agent_name", "agent_card_params", "litellm_params", "static_headers", "extra_headers")
@@ -60,6 +73,64 @@ def agent_config(agent: AgentResponse, *, agent_access_groups: Sequence[str] = (
     return _as_stored(
         {**fields, "identity": _identity_config(agent.identity), "agent_access_groups": list(agent_access_groups)}
     )
+
+
+_ROW_OBJECT: Final = TypeAdapter(Mapping[str, object])
+_SNAPSHOT: Final = TypeAdapter(SnapshotConfig)
+
+
+def _only(row: Mapping[str, object], fields: Iterable[str]) -> Mapping[str, object]:
+    return {key: row[key] for key in fields if key in row}
+
+
+def _stored_identity(raw: object) -> Mapping[str, object] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    binding: Final = _ROW_OBJECT.validate_python(raw)
+    if not binding.get("active"):
+        return None
+    if binding.get("provider") in ("microsoft_entra", "okta"):
+        return _only(binding, identity_config_model(binding).model_fields)
+    return _only(binding, EntraIdentityConfig.model_fields.keys() | OktaIdentityConfig.model_fields.keys())
+
+
+def _stored_switch(raw: object) -> Mapping[str, object] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    switch: Final = _only(_ROW_OBJECT.validate_python(raw), AgentKillSwitchConfig.model_fields)
+    if switch.get("auth") is None:
+        return switch
+    without_auth: Final = _only(switch, switch.keys() - {"auth"})
+    if not isinstance(switch["auth"], Mapping):
+        return without_auth
+    auth: Final = _ROW_OBJECT.validate_python(switch["auth"])
+    kind: Final = auth.get("type")
+    if not isinstance(kind, str):
+        return without_auth
+    fields: Final = {
+        "bearer": AgentKillSwitchBearerAuth.model_fields,
+        "api_key": AgentKillSwitchApiKeyAuth.model_fields,
+        "basic": AgentKillSwitchBasicAuth.model_fields,
+    }
+    known: Final = _only(auth, fields.get(kind, ("type",)))
+    return {**without_auth, "auth": {key: value for key, value in known.items() if isinstance(value, str)}}
+
+
+def unreadable_agent_config(row: Mapping[str, object]) -> SnapshotConfig:
+    """History only. Keep newer values within known config fields, never the whole Prisma row."""
+    permission: Final = row.get("object_permission")
+    fields: Final = (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS) - {"identity", "kill_switch", "object_permission"}
+    config: Final = {
+        **_only(row, fields),
+        "identity": _stored_identity(row.get("identity")),
+        "kill_switch": _stored_switch(row.get("kill_switch")),
+        **(
+            {"object_permission": _only(_ROW_OBJECT.validate_python(permission), AgentObjectPermission.__annotations__)}
+            if isinstance(permission, Mapping)
+            else {}
+        ),
+    }
+    return _as_stored(_SNAPSHOT.validate_python(config))
 
 
 def _as_stored(config: SnapshotConfig) -> SnapshotConfig:

@@ -15,6 +15,7 @@ from litellm.proxy.change_requests.agent_config import (
     PROPOSABLE_FIELDS,
     agent_config,
     apply_change,
+    unreadable_agent_config,
 )
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse
@@ -92,6 +93,23 @@ def test_a_snapshot_holds_every_writable_field_and_no_usage_or_timestamps() -> N
     assert LIVE["agent_access_groups"] == []
     assert LIVE["litellm_params"] == LIVE_AGENT.litellm_params
     assert {"spend", "keys", "created_at", "updated_at", "created_by", "agent_id"}.isdisjoint(LIVE)
+
+
+@pytest.mark.parametrize(
+    ("auth", "expected"),
+    [
+        (["future", {"metadata": "fake-private"}], {}),
+        ({"type": {"metadata": "fake-private"}}, {}),
+        ({"type": "future", "metadata": "fake-private"}, {"auth": {"type": "future"}}),
+        ({"type": "bearer", "token": {"metadata": "fake-private"}}, {"auth": {"type": "bearer"}}),
+        ({"type": "bearer", "token": "fake-token"}, {"auth": {"type": "bearer", "token": "fake-token"}}),
+        (None, {"auth": None}),
+    ],
+)
+def test_a_newer_webhook_only_records_known_auth_fields(auth: JsonValue, expected: SnapshotConfig) -> None:
+    webhook: Final = {"url": "https://fake.example.invalid", "method": "FUTURE"}
+    config: Final = unreadable_agent_config({"kill_switch": {**webhook, "auth": auth}})
+    assert config["kill_switch"] == {**webhook, **expected}
 
 
 def test_clearing_headers_proposes_the_empty_containers_the_writer_persists() -> None:

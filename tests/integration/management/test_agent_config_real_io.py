@@ -34,6 +34,10 @@ async def test_the_agent_writer_accepts_a_snapshot_with_model_permissions() -> N
             assert updated.object_permission == created.object_permission
             assert agent_config(updated) == snapshot
         finally:
+            write_rows(
+                """DELETE FROM "LiteLLM_ResourceVersion" WHERE resource_type = 'agent' AND resource_id = %s""",
+                (created.agent_id,),
+            )
             write_rows('DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', (created.agent_id,))
             write_rows(
                 'DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s',
@@ -63,4 +67,8 @@ async def test_replaying_an_agent_with_null_headers_and_params_preserves_its_sna
             assert agent_config(updated) == snapshot
             assert (snapshot["static_headers"], snapshot["extra_headers"], snapshot["litellm_params"]) == ({}, [], {})
         finally:
+            write_rows(
+                """DELETE FROM "LiteLLM_ResourceVersion" WHERE resource_type = 'agent' AND resource_id = %s""",
+                (created.agent_id,),
+            )
             write_rows('DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', (created.agent_id,))

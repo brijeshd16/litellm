@@ -12,6 +12,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, TypedDict
 
@@ -37,6 +38,7 @@ from litellm.proxy.a2a.agent_card import (
     point_agent_card_at_proxy,
 )
 from litellm.proxy.agent_endpoints.agent_registry import (
+    AgentAlreadyDeleted,
     AgentIdWhere,
     parse_agent_kill_switch,
     parse_agent_litellm_params,
@@ -1079,13 +1081,14 @@ async def patch_agent(
 
 @router.delete(
     "/v1/agents/{agent_id}",
+    response_model=None,
     tags=["Agents"],
     dependencies=[Depends(user_api_key_auth)],
 )
 async def delete_agent(
     agent_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> Mapping[str, str]:
     """
     Delete an agent
 
@@ -1122,7 +1125,10 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
+        with suppress(AgentAlreadyDeleted):
+            await AGENT_REGISTRY.delete_agent_from_db(
+                agent_id=agent_id, prisma_client=prisma_client, deleted_by=user_api_key_dict.user_id or "unknown"
+            )
 
         AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
 
