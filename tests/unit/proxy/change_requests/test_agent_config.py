@@ -16,6 +16,7 @@ from litellm.proxy.change_requests.agent_config import (
     agent_config,
     apply_change,
     unreadable_agent_config,
+    unrestored_fields,
 )
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse
@@ -478,3 +479,31 @@ def test_an_okta_identity_is_recorded_in_the_okta_form() -> None:
         "workload_principal_id": "wlp-1",
         "required_scopes": ["agents.call"],
     }
+
+
+def test_every_field_a_write_left_different_is_named_in_order() -> None:
+    written: Final = {**LIVE, "tpm_limit": 1, "agent_name": "renamed", "kill_switch": None}
+    assert unrestored_fields(LIVE, written) == ("agent_name", "kill_switch", "tpm_limit")
+
+
+@given(flag=st.booleans(), key=st.text(max_size=16))
+def test_a_rollback_must_preserve_boolean_types_in_nested_card_fields(flag: bool, key: str) -> None:
+    stored: Final[SnapshotConfig] = {"agent_card_params": {"metadata": {key: flag}}}
+    written: Final[SnapshotConfig] = {"agent_card_params": {"metadata": {key: int(flag)}}}
+    assert unrestored_fields(stored, written) == ("agent_card_params",)
+
+
+def test_a_field_the_stored_version_holds_as_null_and_the_write_set_is_unrestored() -> None:
+    stored: Final = {**LIVE, "object_permission": None}
+    assert unrestored_fields(stored, LIVE) == ("object_permission",)
+
+
+def test_the_columns_of_an_object_permission_the_writers_do_not_take_are_not_compared() -> None:
+    stored: Final[SnapshotConfig] = {**LIVE, "object_permission": {"models": ["gpt-a"], "object_permission_id": "a"}}
+    written: Final[SnapshotConfig] = {
+        **LIVE,
+        "object_permission": {"models": ["gpt-a"], "object_permission_id": "b", "skills": ["s"]},
+    }
+    changed: Final[SnapshotConfig] = {**LIVE, "object_permission": {"models": ["gpt-b"], "object_permission_id": "a"}}
+    assert unrestored_fields(stored, written) == ()
+    assert unrestored_fields(stored, changed) == ("object_permission",)

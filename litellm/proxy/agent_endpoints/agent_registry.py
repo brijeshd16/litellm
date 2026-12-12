@@ -25,18 +25,25 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
-from litellm.proxy.change_requests.agent_config import agent_config, unreadable_agent_config
+from litellm.proxy.change_requests.agent_config import agent_config, unreadable_agent_config, unrestored_fields
 from litellm.proxy.change_requests.agent_grant import (
     GrantTransaction,
     grant_agent_to_restricted_team,
     invalidate_team_grant,
 )
-from litellm.proxy.change_requests.versions import Version, VersionTransaction, record_version, version_transaction
+from litellm.proxy.change_requests.types import SnapshotConfig
+from litellm.proxy.change_requests.versions import (
+    DeployFailed,
+    Version,
+    VersionTransaction,
+    record_version,
+    version_transaction,
+)
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
@@ -240,6 +247,11 @@ class AgentDeploy(NamedTuple):
     grant_team_id: str | None = None
 
 
+class AgentRollback(NamedTuple):
+    version: int
+    config: SnapshotConfig
+
+
 def agent_history_version(row: VersionedAgentRow, deploy: AgentDeploy | None = None) -> Version:
     version: Final = agent_version(row)
     if version is not None:
@@ -282,7 +294,7 @@ async def _write_agent(
     *,
     before: VersionedAgentRow | None,
     by: str,
-    deploy: AgentDeploy | None = None,
+    deploy: AgentDeploy | AgentRollback | None = None,
     permission_id: str | None = None,
 ) -> _WrittenRow:
     async with prisma_client.tx(timeout=_AGENT_WRITE_TIMEOUT) as tx:
@@ -293,9 +305,12 @@ async def _write_agent(
         )
         table: Final[AgentTableClient] = tx.litellm_agentstable  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as a plain dict, not AgentRecordDump
         written: Final = await write(table)
+        proposal: Final = deploy if isinstance(deploy, AgentDeploy) else None
         if written is not None:
+            if isinstance(deploy, AgentRollback):
+                _require_restored(deploy, written)
             try:
-                await record_agent_version(version_transaction(tx), before, written, by, deploy)
+                await record_agent_version(version_transaction(tx), before, written, by, proposal)
                 await _version_permission_owners(tx, co_owners, by)
             except Exception as exc:
                 # Only a uniqueness failure on the agent itself is a registration conflict.
@@ -303,14 +318,30 @@ async def _write_agent(
                     raise HTTPException(status_code=500, detail="Failed to record agent version") from exc
                 raise
         grant_keys: Final = (
-            await grant_agent_to_restricted_team(_grant_tx(tx), deploy.grant_team_id, written.agent_id)
-            if written is not None and deploy is not None and deploy.grant_team_id is not None
+            await grant_agent_to_restricted_team(_grant_tx(tx), proposal.grant_team_id, written.agent_id)
+            if written is not None and proposal is not None and proposal.grant_team_id is not None
             else None
         )
     await publish_config_change_for_object_type(AgentsRepository.table_name)
     if grant_keys is not None:
         await invalidate_team_grant(grant_keys)
     return written
+
+
+def _require_restored(rollback: AgentRollback, written: VersionedAgentRow) -> None:
+    if written.version != rollback.version:
+        raise HTTPException(409, "The agent changed during rollback")
+    version: Final = agent_version(written)
+    if version is None:
+        raise HTTPException(409, "This release cannot read the restored agent")
+    # Older snapshots did not capture legacy groups. Preserve the current grants in that case.
+    expected: Final = {"agent_access_groups": version.config["agent_access_groups"], **rollback.config}
+    unrestored: Final = unrestored_fields(expected, version.config)
+    if unrestored:
+        raise DeployFailed(
+            409,
+            f"The agent writer cannot restore this version exactly, so nothing was written: {', '.join(unrestored)}",
+        )
 
 
 def object_permission_table(
@@ -639,6 +670,17 @@ def _patched_access_group_ids(agent: PatchAgentRequest) -> Mapping[str, object]:
     return MappingProxyType({"access_group_ids": tuple(dict.fromkeys(agent.get("access_group_ids") or ()))})
 
 
+def _restored_legacy_groups(deploy: AgentDeploy | AgentRollback | None) -> Mapping[str, object]:
+    """Older snapshots omitted legacy groups. Keep the live grants when restoring one."""
+    if not isinstance(deploy, AgentRollback) or "agent_access_groups" not in deploy.config:
+        return MappingProxyType({})
+    try:
+        groups: Final = TypeAdapter(list[str]).validate_python(deploy.config["agent_access_groups"], strict=True)
+    except ValidationError:
+        raise HTTPException(409, "This release cannot restore the stored agent access groups") from None
+    return MappingProxyType({"agent_access_groups": groups})
+
+
 def _patched_kill_switch(agent: PatchAgentRequest, existing: object) -> Mapping[str, object]:
     if "kill_switch" not in agent:
         return MappingProxyType({})
@@ -672,6 +714,37 @@ def restore_redacted_litellm_params(
 
 
 _GRANT_MIGRATION_ACTOR: Final = "system:agent-grant-migration"
+
+
+async def _check_rollback_grants(
+    client: PrismaClient, agent_id: str, agent: PatchAgentRequest, deploy: AgentDeploy | AgentRollback | None
+) -> None:
+    """After a config edit only history remembers which grants the startup migration replaced."""
+    if not isinstance(deploy, AgentRollback):
+        return
+    permission: Final = agent.get("object_permission")
+    grants: Final = permission.get("agents") if permission else None
+    if not grants:
+        return
+    retired: Final = await query_raw_rows(
+        client.writer_db,
+        """SELECT 1 FROM "LiteLLM_ResourceVersion" migrated
+           JOIN "LiteLLM_ResourceVersion" previous
+             ON previous.resource_type = migrated.resource_type AND previous.resource_id = migrated.resource_id
+            AND previous.version = migrated.made_from
+           WHERE migrated.resource_type = 'agent' AND migrated.resource_id = $1
+             AND migrated.status = 'deployed' AND migrated.created_by = $2
+             AND EXISTS (
+                 SELECT FROM unnest($3::text[]) AS requested(id)
+                 WHERE previous.config->'object_permission'->'agents' ? requested.id
+                   AND NOT (migrated.config->'object_permission'->'agents' ? requested.id)
+             ) LIMIT 1""",
+        agent_id,
+        _GRANT_MIGRATION_ACTOR,
+        list(grants),
+    )
+    if retired:
+        raise HTTPException(409, "This version contains migrated agent grants")
 
 
 async def _lock_permission_owners(
@@ -727,9 +800,11 @@ class GrantMigrationResult(NamedTuple):
     missed: int
 
 
-def _gone(agent_id: str, deploy: AgentDeploy | None, otherwise: Exception) -> Exception:
+def _gone(agent_id: str, deploy: AgentDeploy | AgentRollback | None, otherwise: Exception) -> Exception:
     if deploy is None:
         return otherwise
+    if isinstance(deploy, AgentRollback):
+        return HTTPException(409, f"Agent {agent_id} was deleted during rollback")
     return HTTPException(409, f"Agent {agent_id} was deleted after it was proposed")
 
 
@@ -1121,7 +1196,7 @@ class AgentRegistry:
         agent: PatchAgentRequest,
         prisma_client: PrismaClient,
         updated_by: str,
-        deploy: AgentDeploy | None = None,
+        deploy: AgentDeploy | AgentRollback | None = None,
     ) -> AgentResponse:
         """
         Patch an agent in the database.
@@ -1133,7 +1208,7 @@ class AgentRegistry:
             agent: The new agent values to patch
             prisma_client: The Prisma client to use
             updated_by: The user ID of the user who is patching the agent
-            deploy: The change request being deployed, which the write marks deployed in its transaction
+            deploy: The proposal to mark deployed or the rollback version and config the write must match
 
         Returns:
             The patched agent
@@ -1148,6 +1223,7 @@ class AgentRegistry:
 
             update_data: Final[dict[str, object]] = {
                 **_patched_access_group_ids(agent),
+                **_restored_legacy_groups(deploy),
                 **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
             }
             if agent.get("agent_name"):
@@ -1160,8 +1236,9 @@ class AgentRegistry:
                         existing_litellm_params,
                     )
                 )
-            if agent.get("agent_card_params"):
-                update_data["agent_card_params"] = safe_dumps(agent.get("agent_card_params"))
+            card: Final = agent.get("agent_card_params")
+            if card or (isinstance(deploy, AgentRollback) and "agent_card_params" in agent):
+                update_data["agent_card_params"] = safe_dumps(card or {})
 
             for rate_field in (
                 "tpm_limit",
@@ -1177,6 +1254,7 @@ class AgentRegistry:
             if "extra_headers" in agent:
                 extra_headers_value: Final = agent.get("extra_headers")
                 update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
+            await _check_rollback_grants(prisma_client, agent_id, agent, deploy)
             permission_write: Final = await _permission_write(
                 agent, existing_record.object_permission_id, prisma_client
             )

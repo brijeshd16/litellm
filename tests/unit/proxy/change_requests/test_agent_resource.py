@@ -14,7 +14,12 @@ from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.endpoints import merged_agent_card
-from litellm.proxy.change_requests.agent_config import NEW_AGENT_CONFIG, PROPOSABLE_FIELDS, agent_config
+from litellm.proxy.change_requests.agent_config import (
+    ADMIN_ONLY_FIELDS,
+    NEW_AGENT_CONFIG,
+    PROPOSABLE_FIELDS,
+    agent_config,
+)
 from litellm.proxy.change_requests.agent_resource import AgentResource, _changes
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig
 from litellm.proxy.change_requests.versions import Version
@@ -645,3 +650,13 @@ def test_a_deploy_writes_only_the_proposable_fields_that_differ_from_the_live_co
 def test_a_new_agent_writes_every_field_the_proposal_sets() -> None:
     written: Final = _changes(LIVE.config, NEW_AGENT_CONFIG, PROPOSABLE_FIELDS)
     assert set(written) == {"agent_name", "agent_card_params", "litellm_params", "static_headers"}
+
+
+def test_a_rollback_sends_every_field_that_differs_including_the_nulls_the_writers_cannot_store() -> None:
+    older: Final = {**LIVE.config, "tpm_limit": None, "litellm_params": None, "object_permission": None}
+    newer: Final[SnapshotConfig] = {**LIVE.config, "tpm_limit": 5, "object_permission": {"models": ["gpt-a"]}}
+    assert _changes(older, newer, PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS) == {
+        "tpm_limit": None,
+        "litellm_params": None,
+        "object_permission": None,
+    }

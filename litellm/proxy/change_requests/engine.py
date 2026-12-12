@@ -17,6 +17,7 @@ from litellm.proxy.change_requests.types import (
     ProposalStatus,
     ProposeRequest,
     Refusal,
+    RollbackRequest,
     SnapshotConfig,
     ToDeploy,
 )
@@ -47,6 +48,8 @@ class GovernedResource(Protocol):
     async def deploy(self, by: str, change: ToDeploy, /) -> SnapshotConfig | Refusal | None:
         """Return the written snapshot, or None for a delete."""
         ...
+
+    async def rollback(self, by: str, resource_id: str, config: SnapshotConfig, /) -> int | Refusal: ...
 
     def redact(
         self, resource_id: str, config: SnapshotConfig, /, *, is_admin: bool, request_base_url: str
@@ -263,6 +266,75 @@ class ChangeRequests:
         return self._proposal(caller, deployed, False, request_base_url)
 
     @_refuse_when_busy
+    async def history(
+        self, caller: UserAPIKeyAuth, resource_id: str, request_base_url: str
+    ) -> Sequence[Proposal] | Refusal:
+        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+            return _admin_only("read a resource's history")
+        rows: Final = await self._deployed_versions("agent", resource_id)
+        return await self._shown(caller, rows, request_base_url)
+
+    async def _deployed_versions(
+        self, resource_type: str, resource_id: str, version: int | None = None
+    ) -> Sequence["VersionRow"]:
+        from prisma.models import LiteLLM_ResourceVersion
+
+        if _INVALID_TEXT.search(resource_id):
+            return ()
+
+        # Prisma's JSONB decoder cannot read deeply nested configs. The model
+        # can validate the same JSON once the writer returns it as text.
+        rows: Final = await self._db.query_raw(
+            "SELECT "
+            + _VERSION_FIELDS
+            + """
+            FROM "LiteLLM_ResourceVersion"
+            WHERE resource_type = $1 AND resource_id = $2 AND status = 'deployed'
+              AND ($3::integer IS NULL OR version = $3)
+            ORDER BY version ASC
+            """,
+            resource_type,
+            resource_id,
+            version,
+        )
+        return tuple(LiteLLM_ResourceVersion.model_validate(row) for row in rows)
+
+    @_refuse_when_busy
+    async def rollback(
+        self, caller: UserAPIKeyAuth, request: RollbackRequest, request_base_url: str
+    ) -> Proposal | Refusal:
+        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+            return _admin_only("roll back a resource")
+        if _INVALID_TEXT.search(request.resource_id):
+            return Refusal(status_code=404, detail="Resource not found")
+        missing: Final = Refusal(
+            status_code=404, detail=f"Version {request.version} of {request.resource_id} not found"
+        )
+        # PostgreSQL stores resource versions as signed 32-bit integers.
+        if not 0 <= request.version < 2**31:
+            return missing
+        targets: Final = await self._deployed_versions(request.resource_type, request.resource_id, request.version)
+        if not targets:
+            return missing
+        target: Final = targets[0]
+        if target.config is None:
+            return Refusal(status_code=400, detail=f"Version {request.version} deleted the resource")
+        try:
+            version: Final = await _write(
+                self._resources[request.resource_type].rollback(
+                    caller.user_id or "unknown", request.resource_id, _JSON_OBJECT.validate_python(target.config)
+                )
+            )
+        except DeployFailed as failed:
+            return Refusal(status_code=failed.status_code, detail=str(failed))
+        if isinstance(version, Refusal):
+            return version
+        restored: Final = await self._deployed_versions(request.resource_type, request.resource_id, version)
+        if not restored:
+            return Refusal(status_code=409, detail="The restored version is no longer available")
+        return (await self._shown(caller, restored, request_base_url))[0]
+
+    @_refuse_when_busy
     async def get(self, caller: UserAPIKeyAuth, proposal_id: str, request_base_url: str) -> Proposal | Refusal:
         row: Final = await self._proposal_row(proposal_id)
         if row is None or not (user_api_key_has_admin_view(caller) or row.created_by == caller.user_id):
@@ -402,7 +474,8 @@ class ChangeRequests:
     async def _shown(
         self, caller: UserAPIKeyAuth, rows: Sequence["VersionRow"], request_base_url: str
     ) -> Sequence[Proposal]:
-        live: Final = await self._live_versions(rows)
+        pending: Final = tuple(row for row in rows if row.status == "proposed")
+        live: Final = await self._live_versions(pending)
         return tuple(
             self._proposal(
                 caller,
@@ -445,10 +518,12 @@ class ChangeRequests:
         )
 
     async def _live_versions(self, rows: Sequence["VersionRow"]) -> Mapping[tuple[str, str], int]:
+        if not rows:
+            return {}
         # A deployed snapshot can exceed Prisma's JSON depth limit. Only read its version.
         deployed: Final = await self._versions.group_by(
             by=["resource_type", "resource_id"],
-            # bounded-ok: _shown receives one row or a list page capped at _PAGE (100).
+            # bounded-ok: at most _PAGE (100) pending rows. Deployed history contributes none.
             where={"status": "deployed", "resource_id": {"in": list({row.resource_id for row in rows})}},
             max={"version": True},
         )
@@ -462,6 +537,10 @@ def _decision_time() -> datetime:
     # The column keeps milliseconds, so the response matches a later read.
     now: Final = datetime.now(timezone.utc)
     return now.replace(microsecond=now.microsecond // 1000 * 1000)
+
+
+def _admin_only(action: str) -> Refusal:
+    return Refusal(status_code=403, detail=f"Only a proxy admin can {action}")
 
 
 def _not_found(proposal_id: str) -> Refusal:

@@ -39,6 +39,18 @@ class ProposeRequest(BaseModel):
     change: Mapping[str, JsonValue] | None = None
 
 
+# interface-ok: the OpenAPI description of the POST /v1/change_requests/rollback body
+class RollbackRequest(BaseModel):
+    """A proxy admin's request to write a stored version of a resource back as its newest version."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    resource_type: Literal["agent"]
+    resource_id: str
+    version: int
+
+
+# interface-ok: the OpenAPI description of every change request response
 class Proposal(BaseModel):
     model_config = ConfigDict(frozen=True)
 

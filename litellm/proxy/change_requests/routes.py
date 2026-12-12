@@ -12,7 +12,7 @@ from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.change_requests.agent_resource import AgentResource
 from litellm.proxy.change_requests.engine import ChangeRequests
-from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal
+from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal, RollbackRequest
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 
 _T = TypeVar("_T")
@@ -34,7 +34,7 @@ class _SwitchedRoute(APIRoute):
         return (Match.NONE, {}) if match is not Match.NONE and not change_requests_enabled() else (match, child_scope)
 
 
-router: Final = APIRouter(prefix="/v1/change_requests", route_class=_SwitchedRoute, include_in_schema=False)
+router: Final = APIRouter(prefix="/v1/change_requests", route_class=_SwitchedRoute, tags=["Change Requests"])
 
 
 class DecideRequest(BaseModel):
@@ -79,29 +79,38 @@ def _answer(result: _T | Refusal) -> _T:
     return result
 
 
-@router.post("")
+@router.post("", include_in_schema=False)
 async def propose(body: ProposeRequest, request: Request, caller: Caller) -> Proposal:
     return _answer(await _engine().propose(caller, body, str(request.base_url)))
 
 
-@router.get("")
+@router.get("", include_in_schema=False)
 async def list_change_requests(
-    request: Request, caller: Caller, status: ProposalStatus | None = None
+    request: Request, caller: Caller, status: ProposalStatus | None = None, resource_id: str | None = None
 ) -> Sequence[Proposal]:
+    if resource_id is not None:
+        return _answer(await _engine().history(caller, resource_id, str(request.base_url)))
     return await _engine().list(caller, status, str(request.base_url))
 
 
-@router.get("/{proposal_id}")
+@router.post("/rollback")
+# interface-ok: FastAPI publishes the route description in OpenAPI.
+async def rollback(body: RollbackRequest, request: Request, caller: Caller) -> Proposal:
+    """Write a stored version of an agent back as its next version, for a proxy admin."""
+    return _answer(await _engine().rollback(caller, body, str(request.base_url)))
+
+
+@router.get("/{proposal_id}", include_in_schema=False)
 async def get_change_request(proposal_id: str, request: Request, caller: Caller) -> Proposal:
     return _answer(await _engine().get(caller, proposal_id, str(request.base_url)))
 
 
-@router.post("/{proposal_id}/withdraw")
+@router.post("/{proposal_id}/withdraw", include_in_schema=False)
 async def withdraw(proposal_id: str, request: Request, caller: Caller) -> Proposal:
     return _answer(await _engine().withdraw(caller, proposal_id, str(request.base_url)))
 
 
-@router.post("/{proposal_id}/decide")
+@router.post("/{proposal_id}/decide", include_in_schema=False)
 async def decide(proposal_id: str, body: DecideRequest, request: Request, caller: Caller) -> Proposal:
     engine: Final = _engine()
     if body.deploy:

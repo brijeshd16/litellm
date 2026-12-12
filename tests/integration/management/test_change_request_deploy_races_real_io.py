@@ -18,7 +18,7 @@ from litellm.proxy.agent_endpoints import agent_registry, endpoints
 from litellm.proxy.agent_endpoints.agent_registry import AgentDeploy, AgentRegistry
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
 from litellm.proxy.change_requests.agent_grant import grant_agent_to_restricted_team
-from litellm.proxy.change_requests.types import Proposal, ProposeRequest, Refusal, SnapshotConfig
+from litellm.proxy.change_requests.types import Proposal, ProposeRequest, Refusal, RollbackRequest, SnapshotConfig
 from litellm.proxy.db.prisma_client import PrismaWrapper
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.team_endpoints import update_team
@@ -99,6 +99,30 @@ async def test_admin_cannot_replace_a_configured_name_or_its_new_database_owner(
             row["agent_id"]
             for row in read_rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_name = %s', (name,))
         ] == expected
+
+
+@pytest.mark.asyncio
+async def test_rollback_on_a_read_only_writer_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    database_url: Final = os.environ["DATABASE_URL"]
+    parts: Final = urlsplit(database_url)
+    query: Final = "&".join(filter(None, (parts.query, "connection_limit=1")))
+    monkeypatch.setenv("DATABASE_URL", urlunsplit(parts._replace(query=query)))
+    async with isolated_world(monkeypatch) as world:
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        agent_id: Final = await world.admin_agent({"tpm_limit": 1})
+        await AgentRegistry().patch_agent_in_db(agent_id, {"tpm_limit": 2}, world.client, updated_by="root")
+        target: Final = RollbackRequest(resource_type="agent", resource_id=agent_id, version=1)
+        before: Final = (agent_rows(agent_id), versions_of(agent_id))
+        await world.client.writer_db.execute_raw("SET default_transaction_read_only = on")
+        try:
+            result: Final = await world.engine.rollback(ADMIN, target, BASE_URL)
+            assert result == Refusal(status_code=503, detail="The change request database is read-only")
+            assert (agent_rows(agent_id), versions_of(agent_id)) == before
+        finally:
+            await world.client.writer_db.execute_raw("RESET default_transaction_read_only")
+        retry: Final = await world.engine.rollback(ADMIN, target, BASE_URL)
+        assert isinstance(retry, Proposal) and retry.version == 3
+        assert agent_rows(agent_id)[0]["tpm_limit"] == 1
 
 
 @pytest.mark.asyncio

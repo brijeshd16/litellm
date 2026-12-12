@@ -30,6 +30,7 @@ ROUTES: Final = (
     ("GET", "/v1/change_requests/p-1"),
     ("POST", "/v1/change_requests/p-1/withdraw"),
     ("POST", "/v1/change_requests/p-1/decide"),
+    ("POST", "/v1/change_requests/rollback"),
 )
 
 
@@ -132,8 +133,17 @@ def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         ("POST", "/v1/change_requests/p-1/decide", {"deploy": False, "reason": "x"}),
         ("POST", "/v1/change_requests/p-1/decide", {"note": "x"}),
         ("POST", "/v1/change_requests", {"resource_type": "skill"}),
+        ("POST", "/v1/change_requests/rollback", {"resource_type": "agent", "resource_id": "a-1", "version": "latest"}),
+        ("POST", "/v1/change_requests/rollback", {"resource_type": "agent", "resource_id": "a-1"}),
     ],
-    ids=("unknown-status", "unknown-decide-field", "decide-without-deploy", "unknown-resource-type"),
+    ids=(
+        "unknown-status",
+        "unknown-decide-field",
+        "decide-without-deploy",
+        "unknown-resource-type",
+        "rollback-to-a-named-version",
+        "rollback-without-a-version",
+    ),
 )
 @pytest.mark.usefixtures("signed_in")
 def test_a_request_the_routes_do_not_accept_is_refused_with_422(
@@ -167,12 +177,22 @@ def test_an_internal_user_blocked_from_agents_is_blocked_from_change_requests(
     assert CLIENT.get("/v1/change_requests").status_code == 403
 
 
-def test_the_routes_stay_out_of_the_openapi_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+OPERATIONS: Final = {"/v1/change_requests/rollback": {"post"}}
+
+
+def _change_request_operations(schema: Mapping[str, object]) -> Mapping[str, frozenset[str]]:
+    paths: Final = TypeAdapter(dict[str, dict[str, object]]).validate_python(schema["paths"])
+    return {path: frozenset(item) for path, item in paths.items() if path.startswith("/v1/change_requests")}
+
+
+def test_only_rollback_is_in_the_openapi_schema() -> None:
+    assert _change_request_operations(APP.openapi()) == OPERATIONS
+
+
+def test_a_proxy_that_has_not_loaded_the_routes_lists_only_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "app", FastAPI())
     stubbed: Final = proxy_server.get_openapi_schema()
-    for schema in (APP.openapi(), stubbed):
-        paths = TypeAdapter(dict[str, object]).validate_python(schema["paths"])
-        assert not [path for path in paths if path.startswith("/v1/change_requests")]
+    assert _change_request_operations(stubbed) == OPERATIONS
 
 
 def test_every_route_is_listed_for_route_checks() -> None:

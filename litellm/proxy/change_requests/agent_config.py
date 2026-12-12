@@ -45,6 +45,7 @@ ADMIN_ONLY_FIELDS: Final = frozenset(
     )
 )
 _WRITER_TYPES: Final = TypeAdapter(PatchAgentRequest)
+OBJECT_PERMISSION: Final = TypeAdapter(AgentObjectPermission)
 JsonPath: TypeAlias = tuple[str | int, ...]
 _GATEWAY_CREDENTIAL_KEYS: Final = AZURE_ENTRA_LITELLM_PARAM_KEYS | {"custom_llm_provider", "litellm_credential_name"}
 _CARD_URL: Final = ("agent_card_params", "url")
@@ -163,6 +164,20 @@ def hidden_agent_changes(proposed: SnapshotConfig, live: SnapshotConfig) -> tupl
     """Only disclose which settings differ. Both header maps can be null after redaction."""
     fields: Final = ("static_headers", "extra_headers", "identity", "kill_switch", "object_permission")
     return tuple(field for field in fields if not same_json(proposed.get(field), live.get(field)))
+
+
+def unrestored_fields(
+    stored: SnapshotConfig, written: SnapshotConfig, fields: Iterable[str] | None = None
+) -> tuple[str, ...]:
+    compared: Final = stored.keys() | written.keys() if fields is None else fields
+    return tuple(sorted(field for field in compared if _stored_value(field, stored) != _stored_value(field, written)))
+
+
+def _stored_value(field: str, config: SnapshotConfig) -> str:
+    value: Final = config.get(field)
+    if field == "object_permission" and value is not None:
+        return json.dumps(OBJECT_PERMISSION.validate_python(value), sort_keys=True)
+    return json.dumps(value, sort_keys=True)
 
 
 # interface-ok: the one check every proposed agent change passes; validate_url resolves DNS, so call it off the loop

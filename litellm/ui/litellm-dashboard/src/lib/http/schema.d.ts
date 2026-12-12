@@ -22330,6 +22330,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/change_requests/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback
+         * @description Write a stored version of an agent back as its next version, for a proxy admin.
+         */
+        post: operations["rollback_v1_change_requests_rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/chat/completions": {
         parameters: {
             query?: never;
@@ -47872,6 +47892,56 @@ export interface components {
             /** Tokencount */
             tokenCount: number;
         };
+        /** Proposal */
+        Proposal: {
+            /** Config */
+            config: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /**
+             * Hidden Changes
+             * @default []
+             */
+            hidden_changes: string[];
+            /** Id */
+            id: string;
+            /** Is Create */
+            is_create: boolean;
+            /** Live Config */
+            live_config?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /** Made From */
+            made_from: number;
+            /** Note */
+            note: string | null;
+            /** Out Of Date */
+            out_of_date: boolean;
+            /** Resource Id */
+            resource_id: string;
+            /** Resource Type */
+            resource_type: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "deployed" | "rejected" | "withdrawn";
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
+        };
         /**
          * ProviderBudgetResponse
          * @description Complete provider budget configuration and status.
@@ -50722,6 +50792,21 @@ export interface components {
             roles?: {
                 [key: string]: string[];
             };
+        };
+        /**
+         * RollbackRequest
+         * @description A proxy admin's request to write a stored version of a resource back as its newest version.
+         */
+        RollbackRequest: {
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Version */
+            version: number;
         };
         /** RouterFieldsResponse */
         RouterFieldsResponse: {
@@ -91317,6 +91402,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rollback_v1_change_requests_rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
                 };
             };
             /** @description Validation Error */

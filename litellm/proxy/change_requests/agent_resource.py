@@ -13,6 +13,7 @@ from litellm.proxy.agent_endpoints.agent_registry import (
     AGENT_INCLUDE,
     AgentDeploy,
     AgentRecord,
+    AgentRollback,
     agent_version,
     agents_table,
     check_create_name,
@@ -25,19 +26,22 @@ from litellm.proxy.agent_endpoints.endpoints import merged_agent_card, redact_se
 from litellm.proxy.change_requests.agent_config import (
     ADMIN_ONLY_FIELDS,
     NEW_AGENT_CONFIG,
+    OBJECT_PERMISSION,
     PROPOSABLE_FIELDS,
     JsonPath,
     agent_config,
     apply_change,
     json_leaves,
     same_json,
+    unrestored_fields,
 )
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig, ToDeploy
-from litellm.proxy.change_requests.versions import Version
+from litellm.proxy.change_requests.versions import DeployFailed, Version
 from litellm.proxy.common_utils.json_merge_patch import apply_json_merge_patch
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import ResourceVersionRepository
 from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
+from litellm.types.proxy.agent_identity import AGENT_IDENTITY_CONFIG
 
 _Leaf: TypeAlias = tuple[JsonPath, str]
 _CALL_FIELDS: Final = ("litellm_params", "static_headers", "extra_headers")
@@ -164,7 +168,11 @@ class AgentResource:
             return Refusal(status_code=409, detail=f"Agent {change.resource_id} already exists")
         deploy: Final = AgentDeploy(change.proposal_id, note=change.note, decided_at=change.decided_at)
         if change.config is not None:
-            return await self._patch(by, row, change.config, deploy)
+            live: Final = agent_version(row)
+            if live is None:
+                return Refusal(status_code=409, detail=f"This release cannot read agent {row.agent_id}")
+            changes: Final = _changes(change.config, live.config, PROPOSABLE_FIELDS)
+            return await self._patch(by, row, changes, deploy)
         try:
             await global_agent_registry.delete_agent_from_db(change.resource_id, self._prisma_client, by, deploy)
         except HTTPException as e:
@@ -172,18 +180,34 @@ class AgentResource:
         await global_agent_registry.apply_deploy(row.agent_id, self._prisma_client)
         return None
 
+    async def rollback(self, by: str, agent_id: str, config: SnapshotConfig) -> int | Refusal:
+        row: Final = await self._row(agent_id)
+        if row is None:
+            return Refusal(status_code=400, detail=f"Agent {agent_id} was deleted, so it cannot be rolled back")
+        live: Final = agent_version(row)
+        if live is None:
+            return Refusal(status_code=409, detail="This release cannot read the current agent")
+        if _snapshot_agent(agent_id, config) is None:
+            return Refusal(status_code=409, detail="This release cannot read the stored agent version")
+        changes: Final = _changes(
+            config, live.config, (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS) - {"agent_access_groups"}
+        )
+        rollback: Final = AgentRollback(live.number + 1, config)
+        result: Final = await self._patch(by, row, changes, rollback)
+        return result if isinstance(result, Refusal) else rollback.version
+
     async def _row(self, agent_id: str) -> AgentRecord | None:
         return await agents_table(self._prisma_client, use_writer=True).find_unique(
             where={"agent_id": agent_id}, include=AGENT_INCLUDE
         )
 
     async def _patch(
-        self, by: str, row: AgentRecord, config: SnapshotConfig, deploy: AgentDeploy
+        self,
+        by: str,
+        row: AgentRecord,
+        changes: SnapshotConfig,
+        deploy: AgentDeploy | AgentRollback,
     ) -> SnapshotConfig | Refusal:
-        live: Final = agent_version(row)
-        if live is None:
-            return Refusal(status_code=409, detail=f"This release cannot read agent {row.agent_id}")
-        changes: Final = _changes(config, live.config, PROPOSABLE_FIELDS)
         name: Final = changes.get("agent_name")
         if isinstance(name, str) and global_agent_registry.has_config_agent_name(name):
             return Refusal(status_code=400, detail=f"Agent with name {name} already exists")
@@ -227,7 +251,9 @@ class AgentResource:
         return _exact(_call_leaves(config)) - _exact(_call_leaves(shown))
 
     def redact(self, agent_id: str, config: SnapshotConfig, *, is_admin: bool, request_base_url: str) -> SnapshotConfig:
-        agent: Final = AgentResponse.model_validate({**config, "agent_id": agent_id, "identity": None})
+        agent: Final = _snapshot_agent(agent_id, config)
+        if agent is None:
+            return {}
         shown: Final = redact_sensitive_agent_fields((agent,), is_admin=is_admin, request_base_url=request_base_url)[0]
         return {
             **shown.model_dump(mode="json", include=config.keys() & (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS)),
@@ -241,8 +267,30 @@ class AgentResource:
         }
 
 
+def _snapshot_agent(agent_id: str, config: SnapshotConfig) -> AgentResponse | None:
+    """Snapshots store identity configuration, while AgentResponse expects a live binding."""
+    identity: Final = config.get("identity")
+    permission: Final = config.get("object_permission")
+    try:
+        if identity is not None:
+            AGENT_IDENTITY_CONFIG.validate_python(identity)
+        if permission is not None:
+            OBJECT_PERMISSION.validate_python(permission)
+        return AgentResponse.model_validate({**config, "agent_id": agent_id, "identity": None})
+    except ValidationError:
+        return None
+
+
 def _changes(config: SnapshotConfig, base: SnapshotConfig, fields: frozenset[str]) -> Mapping[str, JsonValue]:
-    return {field: config[field] for field in fields if not same_json(config.get(field), base.get(field))}
+    try:
+        permission: Final = config.get("object_permission")
+        if "object_permission" not in fields and permission is not None:
+            # Validate the stored proposal without parsing live permissions a proposal cannot change.
+            OBJECT_PERMISSION.validate_python(permission)
+        changed: Final = unrestored_fields(config, base, fields)
+    except ValidationError:
+        raise DeployFailed(409, "This release cannot compare the stored agent permissions") from None
+    return {field: config[field] for field in changed if field in config}
 
 
 def _create_request(changes: Mapping[str, JsonValue]) -> AgentConfig:
@@ -250,7 +298,13 @@ def _create_request(changes: Mapping[str, JsonValue]) -> AgentConfig:
 
 
 def _patch_request(changes: Mapping[str, JsonValue]) -> PatchAgentRequest:
-    return cast("PatchAgentRequest", changes)  # cast-ok: validated when proposed; AgentCard would drop card keys
+    permission: Final = changes.get("object_permission")
+    trimmed: Final = (
+        changes
+        if permission is None
+        else {**changes, "object_permission": OBJECT_PERMISSION.validate_python(permission)}
+    )
+    return cast("PatchAgentRequest", trimmed)  # cast-ok: validated when proposed; AgentCard would drop card keys
 
 
 def _proposed_fields(

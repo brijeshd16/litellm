@@ -91,15 +91,14 @@ class World:
         return result
 
 
+async def members_of(team_id: str) -> LiteLLM_TeamTable:
+    return LiteLLM_TeamTable(team_id=team_id, members_with_roles=[Member.model_validate(member) for member in MEMBERS])
+
+
 @asynccontextmanager
 async def isolated_world(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[World]:
     monkeypatch.setattr(global_agent_registry, "agent_list", [])
     monkeypatch.setattr(global_agent_registry, "db_agent_names", frozenset[str]())
-
-    async def members_of(team_id: str) -> LiteLLM_TeamTable | None:
-        return LiteLLM_TeamTable(
-            team_id=team_id, members_with_roles=[Member.model_validate(member) for member in MEMBERS]
-        )
 
     async with connected_proxy_prisma(os.environ["DATABASE_URL"]) as client:
         database: Final = await Database.open(
