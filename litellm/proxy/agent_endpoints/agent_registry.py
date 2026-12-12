@@ -214,7 +214,7 @@ async def _locked_agent_deletion(
     raise HTTPException(status_code=409, detail="Agent keys changed concurrently. Retry the request.")
 
 
-def _agent_version(row: VersionedAgentRow) -> Version | None:
+def agent_version(row: VersionedAgentRow) -> Version | None:
     agent: Final = _readable_agent(row.model_dump())
     if agent is None:
         return None
@@ -224,7 +224,7 @@ def _agent_version(row: VersionedAgentRow) -> Version | None:
 
 def agent_history_version(row: VersionedAgentRow) -> Version:
     """Project a stored row for history only, including rows from a newer release."""
-    return _agent_version(row) or Version(
+    return agent_version(row) or Version(
         row.version, unreadable_agent_config(row.model_dump()), row.updated_by, row.updated_at
     )
 
@@ -559,7 +559,7 @@ def _restore_redacted_nested_value(incoming_value: object, existing_value: objec
             if isinstance(existing_value, Mapping)
             else _EMPTY_LITELLM_PARAMS
         )
-        return _restore_redacted_litellm_params(typed_incoming_map, existing_map, _depth + 1)
+        return restore_redacted_litellm_params(typed_incoming_map, existing_map, _depth + 1)
     if isinstance(incoming_value, (list, tuple)):
         typed_incoming_seq: Final = _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(incoming_value)
         existing_seq: Final = (
@@ -608,7 +608,7 @@ def _patched_kill_switch(agent: PatchAgentRequest, existing: object) -> Mapping[
     return MappingProxyType({"kill_switch": serialize_agent_kill_switch(agent.get("kill_switch"), existing)})
 
 
-def _restore_redacted_litellm_params(
+def restore_redacted_litellm_params(
     incoming: Mapping[str, object],
     existing: Mapping[str, object],
     _depth: int = 0,
@@ -753,6 +753,14 @@ class AgentRegistry:
 
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
+
+    def is_config_agent(self, agent_id: str) -> bool:
+        agent: Final = self.get_agent_by_id(agent_id)
+        return (
+            agent is not None
+            and agent.agent_name not in self.db_agent_names
+            and agent.agent_id in self.config_agent_legacy_ids.values()
+        )
 
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """
@@ -901,7 +909,7 @@ class AgentRegistry:
             # marker (e.g. a stray client re-post) is dropped rather than
             # persisted as the literal placeholder string.
             litellm_params_obj: Final = agent.get("litellm_params", {})
-            litellm_params_dict: Final = _restore_redacted_litellm_params(
+            litellm_params_dict: Final = restore_redacted_litellm_params(
                 _dump_agent_params(litellm_params_obj), _EMPTY_LITELLM_PARAMS
             )
             litellm_params: Final[str] = safe_dumps(litellm_params_dict)
@@ -1051,7 +1059,7 @@ class AgentRegistry:
             if "litellm_params" in agent:
                 existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
                 update_data["litellm_params"] = safe_dumps(
-                    _restore_redacted_litellm_params(
+                    restore_redacted_litellm_params(
                         _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
                         existing_litellm_params,
                     )
@@ -1139,7 +1147,7 @@ class AgentRegistry:
 
             # Serialize litellm_params
             litellm_params_obj: Final = agent.get("litellm_params", {})
-            litellm_params_dict: Final = _restore_redacted_litellm_params(
+            litellm_params_dict: Final = restore_redacted_litellm_params(
                 _dump_agent_params(litellm_params_obj), existing_litellm_params
             )
             litellm_params: Final[str] = safe_dumps(litellm_params_dict)
