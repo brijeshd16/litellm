@@ -26,6 +26,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "background_health_checks",
     "blocked_file_extensions",
     "cancel_on_disconnect",
+    "change_request_approvers",
     "claude_code_gateway_managed_settings",
     "claude_code_marketplace_auth_required",
     "completion_model",

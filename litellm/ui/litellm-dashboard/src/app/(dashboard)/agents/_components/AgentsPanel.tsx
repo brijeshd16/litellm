@@ -142,7 +142,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId
   const isAdmin = isAdminRole(role);
   const isAdminTier = isProxyAdminTierRole(role);
   const { proposals: queuedProposals, reload: reloadQueue } = useChangeRequests(accessToken, isAdminTier, "proposed");
-  const { proposals: visibleProposals, reload: reloadOwn } = useChangeRequests(accessToken, canProposeRole(userRole));
+  const { proposals: visibleProposals, reload: reloadOwn } = useChangeRequests(
+    accessToken,
+    canProposeRole(userRole),
+    undefined,
+    true,
+  );
   const canPropose = canProposeForTeam(visibleProposals, teams);
   const ownProposals = useMemo(
     () => visibleProposals?.filter((proposal) => proposal.created_by === userId),

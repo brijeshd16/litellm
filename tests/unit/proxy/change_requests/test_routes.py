@@ -200,3 +200,26 @@ def test_every_route_is_listed_for_route_checks() -> None:
     assert served == set(LiteLLMRoutes.change_request_routes.value)
     assert served <= set(LiteLLMRoutes.self_managed_routes.value)
     assert served <= set(LiteLLMRoutes.management_routes.value)
+
+
+@pytest.mark.parametrize(
+    ("settings", "approve"),
+    [
+        ({}, False),
+        ({"change_request_approvers": ["proxy_admin"]}, False),
+        ({"change_request_approvers": ["proxy_admin", "team_admin"]}, True),
+        ({"change_request_approvers": "team_admin"}, False),
+    ],
+)
+def test_team_admins_approve_only_when_the_setting_lists_them(
+    monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, object], approve: bool
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    assert routes.team_admins_approve() is approve
+
+
+def test_team_admins_approve_when_the_setting_is_stored_in_the_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings: Final = proxy_server.ProxyConfig().settings
+    settings.apply_db_row("general_settings", {"change_request_approvers": ["proxy_admin", "team_admin"]})
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    assert routes.team_admins_approve() is True

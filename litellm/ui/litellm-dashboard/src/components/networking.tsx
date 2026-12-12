@@ -5848,9 +5848,13 @@ export interface ChangeRequest {
 export const listChangeRequestsCall = async (
   accessToken: string,
   status?: ChangeRequestStatus,
+  mine = false,
 ): Promise<ChangeRequest[] | null> => {
   try {
-    return await apiClient.get<ChangeRequest[]>("/v1/change_requests", { accessToken, query: { status } });
+    return await apiClient.get<ChangeRequest[]>("/v1/change_requests", {
+      accessToken,
+      query: { status, mine: mine ? "true" : undefined },
+    });
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) return null;
     throw error;

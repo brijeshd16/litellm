@@ -22,7 +22,7 @@ from litellm.proxy.change_requests.types import (
     ToDeploy,
 )
 from litellm.proxy.change_requests.versions import DeployFailed, Version
-from litellm.proxy.management.teams.authz import is_team_member
+from litellm.proxy.management.teams.authz import is_team_admin, is_team_member
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import ResourceVersionRepository
 from litellm.types.proxy.auth.user_api_key_auth import user_api_key_has_admin_view
@@ -113,12 +113,17 @@ async def _write(operation: Awaitable[_T]) -> _T | Refusal:
 
 class ChangeRequests:
     def __init__(
-        self, prisma_client: PrismaClient, resources: Mapping[str, GovernedResource], team_lookup: TeamLookup
+        self,
+        prisma_client: PrismaClient,
+        resources: Mapping[str, GovernedResource],
+        team_lookup: TeamLookup,
+        team_admins_approve: bool = False,
     ) -> None:
         self._versions: Final = ResourceVersionRepository(prisma_client, use_writer=True).table
         self._db: Final = prisma_client.writer_db
         self._resources: Final = resources
         self._team_lookup: Final = team_lookup
+        self._team_admins_approve: Final = team_admins_approve
 
     @_refuse_when_busy
     async def propose(
@@ -337,14 +342,18 @@ class ChangeRequests:
     @_refuse_when_busy
     async def get(self, caller: UserAPIKeyAuth, proposal_id: str, request_base_url: str) -> Proposal | Refusal:
         row: Final = await self._proposal_row(proposal_id)
-        if row is None or not (user_api_key_has_admin_view(caller) or row.created_by == caller.user_id):
+        if row is None or not (
+            user_api_key_has_admin_view(caller)
+            or row.created_by == caller.user_id
+            or (self._team_admins_approve and await self._administers(caller, row.team_id))
+        ):
             return _not_found(proposal_id)
         return (await self._shown(caller, (row,), request_base_url))[0]
 
     async def list(
-        self, caller: UserAPIKeyAuth, status: ProposalStatus | None, request_base_url: str
+        self, caller: UserAPIKeyAuth, status: ProposalStatus | None, request_base_url: str, *, mine: bool = False
     ) -> Sequence[Proposal]:
-        result: Final = await self._list(caller, status, request_base_url)
+        result: Final = await self._list(caller, status, request_base_url, mine=mine)
         if isinstance(result, Refusal):
             from fastapi import HTTPException
 
@@ -353,14 +362,15 @@ class ChangeRequests:
 
     @_refuse_when_busy
     async def _list(
-        self, caller: UserAPIKeyAuth, status: ProposalStatus | None, request_base_url: str
+        self, caller: UserAPIKeyAuth, status: ProposalStatus | None, request_base_url: str, *, mine: bool = False
     ) -> Sequence[Proposal]:
-        author: Final = None if user_api_key_has_admin_view(caller) else caller.user_id or ""
-        rows: Final = await self._proposal_rows(status=status, author=author)
+        author: Final = None if not mine and user_api_key_has_admin_view(caller) else caller.user_id or ""
+        include_team: Final = self._team_admins_approve and not mine and caller.user_id is not None
+        rows: Final = await self._proposal_rows(status=status, author=author, include_team=include_team)
         shown: Final = await self._shown(caller, rows, request_base_url)
         if status is None and caller.team_id == UI_TEAM_ID and caller.user_role == LitellmUserRoles.INTERNAL_USER:
             return await self._with_retry_names(caller, shown)
-        if status != "proposed" or not user_api_key_has_admin_view(caller):
+        if mine or status != "proposed" or not user_api_key_has_admin_view(caller):
             return shown
         # The worker serving the dashboard's agent list can still have the previous version.
         ids: Final = tuple({item.resource_id for item in shown if item.resource_type == "agent" and not item.is_create})
@@ -395,6 +405,7 @@ class ChangeRequests:
             item
             for item in shown
             if item.resource_type == "agent"
+            and item.created_by == caller.user_id
             and not item.is_create
             and (item.out_of_date or item.status in ("withdrawn", "rejected"))
         )
@@ -409,14 +420,33 @@ class ChangeRequests:
         )
 
     async def _decidable(self, caller: UserAPIKeyAuth, proposal_id: str) -> "VersionRow | Refusal":
-        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
-            return Refusal(status_code=403, detail="Only a proxy admin can decide a change request")
+        is_proxy_admin: Final = caller.user_role == LitellmUserRoles.PROXY_ADMIN
+        if caller.user_role in _VIEW_ONLY_ROLES or not (is_proxy_admin or self._team_admins_approve):
+            return _admin_only("decide a change request")
         row: Final = await self._proposal_row(proposal_id)
         if row is None:
             return _not_found(proposal_id)
         if row.created_by == caller.user_id:
             return Refusal(status_code=403, detail="A change request is decided by someone other than its proposer")
-        return row
+        if is_proxy_admin:
+            return row
+        return await self._team_admin_decision(caller, row)
+
+    async def _team_admin_decision(self, caller: UserAPIKeyAuth, row: "VersionRow") -> "VersionRow | Refusal":
+        denied: Final = Refusal(
+            status_code=403,
+            detail="Only a proxy admin can decide a change to an existing resource, and a new one is decided by "
+            "an admin of the proposing team",
+        )
+        if not row.is_create or not await self._administers(caller, row.team_id):
+            return denied
+        # A concurrent decision can land while we check team membership.
+        current: Final = await self._proposal_row(row.id)
+        return current if current is not None else _not_found(row.id)
+
+    async def _administers(self, caller: UserAPIKeyAuth, team_id: str | None) -> bool:
+        team: Final = None if team_id is None else await self._team_lookup(team_id)
+        return team is not None and is_team_admin(caller, team)
 
     async def _proposal_row(self, proposal_id: str) -> "VersionRow | None":
         if _INVALID_TEXT.search(proposal_id):
@@ -425,7 +455,12 @@ class ChangeRequests:
         return rows[0] if rows else None
 
     async def _proposal_rows(
-        self, *, proposal_id: str | None = None, status: ProposalStatus | None = None, author: str | None = None
+        self,
+        *,
+        proposal_id: str | None = None,
+        status: ProposalStatus | None = None,
+        author: str | None = None,
+        include_team: bool = False,
     ) -> Sequence["VersionRow"]:
         from prisma.models import LiteLLM_ResourceVersion
 
@@ -433,10 +468,13 @@ class ChangeRequests:
             "SELECT "
             + _VERSION_FIELDS
             + """
-            FROM "LiteLLM_ResourceVersion"
+            FROM "LiteLLM_ResourceVersion" v
             WHERE team_id IS NOT NULL AND ($1::text IS NULL OR id = $1)
               AND ($2::text IS NULL OR status = $2)
-              AND ($3::text IS NULL OR created_by = $3)
+              AND ($3::text IS NULL OR created_by = $3 OR ($5::boolean AND EXISTS (
+                  SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.team_id = v.team_id
+                  AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text, 'role', 'admin'))
+              )))
             ORDER BY created_at DESC, id DESC
             LIMIT $4
             """,
@@ -444,6 +482,7 @@ class ChangeRequests:
             status,
             author,
             _PAGE,
+            include_team,
         )
         return tuple(LiteLLM_ResourceVersion.model_validate(row) for row in rows)
 

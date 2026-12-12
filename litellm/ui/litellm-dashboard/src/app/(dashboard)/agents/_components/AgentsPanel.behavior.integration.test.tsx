@@ -469,7 +469,7 @@ describe("AgentsPanel", () => {
     expect(await screen.findByText("Proposed agent changes")).toBeInTheDocument();
     expect(screen.getByText("refund-bot")).toBeInTheDocument();
     expect(screen.getByText("invoice-bot")).toBeInTheDocument();
-    expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", "proposed");
+    expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", "proposed", false);
   });
 
   describe("deciding a proposal", () => {
@@ -956,7 +956,7 @@ describe("AgentsPanel", () => {
     expect(await screen.findByRole("button", { name: "Propose New Agent" })).toBeInTheDocument();
     expect(screen.getByText("My agent change proposals")).toBeInTheDocument();
     expect(screen.queryByText("Add New Agent")).not.toBeInTheDocument();
-    expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", undefined);
+    expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", undefined, true);
   });
 
   it("should show a team member no proposal controls when the proxy answers 404", async () => {

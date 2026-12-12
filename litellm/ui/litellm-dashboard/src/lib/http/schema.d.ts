@@ -34191,6 +34191,11 @@ export interface components {
              */
             cancel_on_disconnect?: boolean | null;
             /**
+             * Change Request Approvers
+             * @description Who decides a change request. team_admin lets an admin of the proposing team decide a new agent
+             */
+            change_request_approvers?: ("proxy_admin" | "team_admin")[] | null;
+            /**
              * Claude Code Gateway Managed Settings
              * @description Claude Code managed-settings.json served verbatim at the gateway's /claude_code_gateway/managed/settings endpoint. When unset the endpoint returns 404 (no managed policy)
              */

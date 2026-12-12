@@ -6,11 +6,16 @@ import { createQueryKeys } from "../common/queryKeysFactory";
 
 const changeRequestKeys = createQueryKeys("changeRequests");
 
-export const useChangeRequests = (accessToken: string | null, enabled: boolean, status?: ChangeRequestStatus) => {
-  const filters = { accessToken: accessToken ?? "", status: status ?? "" };
+export const useChangeRequests = (
+  accessToken: string | null,
+  enabled: boolean,
+  status?: ChangeRequestStatus,
+  mine = false,
+) => {
+  const filters = { accessToken: accessToken ?? "", status: status ?? "", mine };
   const options: UseQueryOptions<ChangeRequest[] | null> = {
     queryKey: changeRequestKeys.list({ filters }),
-    queryFn: async () => await listChangeRequestsCall(accessToken!, status),
+    queryFn: async () => await listChangeRequestsCall(accessToken!, status, mine),
     enabled: Boolean(accessToken) && enabled,
     retry: false,
   };

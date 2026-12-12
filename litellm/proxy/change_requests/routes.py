@@ -65,12 +65,24 @@ async def _team(team_id: str) -> LiteLLM_TeamTable | None:
         return None
 
 
+def team_admins_approve() -> bool:
+    from litellm.proxy.proxy_server import current_general_settings
+
+    approvers: Final = current_general_settings().get("change_request_approvers")
+    return isinstance(approvers, list) and "team_admin" in approvers
+
+
 def _engine() -> ChangeRequests:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
-    return ChangeRequests(prisma_client, {"agent": AgentResource(prisma_client)}, _team)
+    return ChangeRequests(
+        prisma_client,
+        {"agent": AgentResource(prisma_client)},
+        _team,
+        team_admins_approve(),
+    )
 
 
 def _answer(result: _T | Refusal) -> _T:
@@ -86,11 +98,15 @@ async def propose(body: ProposeRequest, request: Request, caller: Caller) -> Pro
 
 @router.get("", include_in_schema=False)
 async def list_change_requests(
-    request: Request, caller: Caller, status: ProposalStatus | None = None, resource_id: str | None = None
+    request: Request,
+    caller: Caller,
+    status: ProposalStatus | None = None,
+    resource_id: str | None = None,
+    mine: bool = False,
 ) -> Sequence[Proposal]:
     if resource_id is not None:
         return _answer(await _engine().history(caller, resource_id, str(request.base_url)))
-    return await _engine().list(caller, status, str(request.base_url))
+    return await _engine().list(caller, status, str(request.base_url), mine=mine)
 
 
 @router.post("/rollback")

@@ -3479,6 +3479,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         False,
         description="Serve /v1/change_requests, where team members propose agent changes for an admin to deploy",
     )
+    change_request_approvers: Sequence[Literal["proxy_admin", "team_admin"]] | None = Field(
+        None,
+        description="Who decides a change request. team_admin lets an admin of the proposing team decide a new agent",
+    )
     user_url_validation: bool | None = Field(
         None,
         description=(
