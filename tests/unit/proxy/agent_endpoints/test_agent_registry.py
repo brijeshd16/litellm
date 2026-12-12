@@ -589,7 +589,7 @@ async def test_agent_deletion_revokes_managed_keys_and_keeps_identity_history(ma
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=2)
     tx.litellm_retiredagent.upsert = AsyncMock()
     result: Final = await registry.delete_agent_from_db("agent-123", database)
-    assert result["agent_id"] == "agent-123"
+    assert result == row.model_dump(exclude={"version"})
     tx.litellm_agentstable.delete.assert_awaited_once_with(where={"agent_id": "agent-123"})
     if managed:
         tx.litellm_retiredagent.upsert.assert_awaited_once_with(
@@ -1304,6 +1304,7 @@ def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM
             "identity_managed": False,
             "enabled": True,
             "execution_mode": "autonomous",
+            "version": 0,
             **{
                 key: json.dumps(value)
                 if key in ("litellm_params", "agent_card_params", "kill_switch", "static_headers")
@@ -1501,6 +1502,7 @@ async def test_agent_listing_preserves_stored_identity_bindings(bound: bool) -> 
         identity=binding if bound else None,
         enabled=True,
         execution_mode="autonomous",
+        version=0,
         spend=0.0,
         agent_access_groups=[],
         access_group_ids=[],
@@ -1513,6 +1515,7 @@ async def test_agent_listing_preserves_stored_identity_bindings(bound: bool) -> 
     client: Final = MagicMock()
     client.db.litellm_agentstable.find_many = AsyncMock(return_value=[row])
     listed: Final = await AgentRegistry.get_all_agents_from_db(client)
+    assert listed == [row.model_dump(exclude={"version"})]
     response: Final = AgentResponse.model_validate(listed[0])
     if bound:
         assert response.identity is not None

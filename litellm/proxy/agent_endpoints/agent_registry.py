@@ -794,7 +794,7 @@ class AgentRegistry:
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
         await _evict_cached_bindings(existing.identity)
-        return deleted_agent.model_dump()
+        return deleted_agent.model_dump(exclude={"version"})
 
     async def patch_agent_in_db(
         self,
@@ -1012,7 +1012,8 @@ class AgentRegistry:
 
             agents: Final[list[dict[str, object]]] = []
             for agent in agents_from_db:
-                agent_dict = agent.model_dump()
+                agent_dict = dict(agent.model_dump())
+                agent_dict.pop("version", None)
                 # object_permission is eagerly loaded via include above
                 if agent.object_permission is not None:
                     try:
