@@ -159,6 +159,12 @@ def same_json(left: JsonValue, right: JsonValue) -> bool:
     return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
+def hidden_agent_changes(proposed: SnapshotConfig, live: SnapshotConfig) -> tuple[str, ...]:
+    """Only disclose which settings differ. Both header maps can be null after redaction."""
+    fields: Final = ("static_headers", "extra_headers", "identity", "kill_switch", "object_permission")
+    return tuple(field for field in fields if not same_json(proposed.get(field), live.get(field)))
+
+
 # interface-ok: the one check every proposed agent change passes; validate_url resolves DNS, so call it off the loop
 def apply_change(live: SnapshotConfig, change: Mapping[str, JsonValue]) -> SnapshotConfig | Refusal:
     """Merge a team's change onto the live config (NEW_AGENT_CONFIG for a create), or say why it is refused."""

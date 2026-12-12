@@ -1,28 +1,47 @@
 import React from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render as renderBare, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
+import type { Agent } from "@/components/agents/types";
 import * as networking from "@/components/networking";
 
-vi.mock("@/components/networking", () => ({
+vi.mock("@/components/networking", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/networking")>()),
+  getAgentCreateMetadata: vi.fn().mockResolvedValue([]),
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
+  listChangeRequestsCall: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock("./add_agent_form", () => ({
-  default: () => <div data-testid="add-agent-form" />,
-}));
+const render = (ui: React.ReactElement) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return renderBare(ui, {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
+};
 
-vi.mock("./agent_info", () => ({
-  default: () => <div data-testid="agent-info" />,
-}));
+const refundBot: Agent = {
+  agent_id: "agent-1",
+  agent_name: "refund-bot",
+  agent_card_params: {},
+  litellm_params: {},
+  enabled: true,
+  execution_mode: "autonomous",
+  identity_managed: false,
+  jwt_auth_configured: false,
+  object_permission: null,
+  spend: 0,
+  keys: [],
+};
 
 describe("AgentsPanel", () => {
   beforeEach(() => {
     // mockReset (not mockClear) so an unconsumed *Once queue cannot leak into the next test
     vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
     vi.mocked(networking.deleteAgentCall).mockReset().mockResolvedValue({});
+    vi.mocked(networking.listChangeRequestsCall).mockReset().mockResolvedValue(null);
   });
 
   it("should render the Agents panel title", () => {
@@ -83,13 +102,15 @@ describe("AgentsPanel", () => {
     vi.mocked(networking.getAgentsList).mockResolvedValue({
       agents: [
         {
+          ...refundBot,
           agent_id: "agent-with-key",
           agent_name: "Keyed Agent",
           litellm_params: { model: "gpt-4" },
           spend: 0,
-          keys: [{ token: "hash-aaa", key_alias: "primary", key_name: "sk-...aaa" }],
+          keys: [{ token: "hash-aaa", key_alias: "primary", key_name: "test-key" }],
         },
         {
+          ...refundBot,
           agent_id: "agent-no-key",
           agent_name: "Keyless Agent",
           litellm_params: { model: "gpt-4" },
@@ -107,7 +128,7 @@ describe("AgentsPanel", () => {
     expect(within(keylessRow).getByText("Needs Setup")).toBeInTheDocument();
   });
 
-  it("should refetch with health_check=true when the toggle is enabled", async () => {
+  it("requests one list per health toggle when change requests are off", async () => {
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
     await waitFor(() => {
@@ -117,8 +138,11 @@ describe("AgentsPanel", () => {
     await user.click(screen.getByRole("switch"));
 
     await waitFor(() => {
-      expect(networking.getAgentsList).toHaveBeenCalledWith("test-token", true);
+      expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true);
     });
+    await user.click(screen.getByRole("switch"));
+    expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, health]) => health)).toEqual([false, true, false]);
+    expect(networking.listChangeRequestsCall).toHaveBeenCalledTimes(1);
   });
 
   it("should delete an agent through the ⋯ menu and confirm modal, then refetch", async () => {
@@ -126,6 +150,7 @@ describe("AgentsPanel", () => {
     vi.mocked(networking.getAgentsList).mockResolvedValue({
       agents: [
         {
+          ...refundBot,
           agent_id: "agent-9",
           agent_name: "Doomed Agent",
           litellm_params: { model: "gpt-4" },
@@ -171,7 +196,8 @@ describe("AgentsPanel", () => {
   });
 
   it("should not show rows fetched with a previous access token after the token changes", async () => {
-    const agentFor = (name: string) => ({
+    const agentFor = (name: string): Agent => ({
+      ...refundBot,
       agent_id: `id-${name}`,
       agent_name: name,
       litellm_params: { model: "gpt-4" },
@@ -207,7 +233,14 @@ describe("AgentsPanel", () => {
     vi.mocked(networking.getAgentsList)
       .mockResolvedValueOnce({
         agents: [
-          { agent_id: "stale", agent_name: "Stale Agent", litellm_params: { model: "gpt-4" }, spend: 0, keys: [] },
+          {
+            ...refundBot,
+            agent_id: "stale",
+            agent_name: "Stale Agent",
+            litellm_params: { model: "gpt-4" },
+            spend: 0,
+            keys: [],
+          },
         ],
       })
       .mockRejectedValueOnce(new Error("unauthorized"));
@@ -224,9 +257,7 @@ describe("AgentsPanel", () => {
   });
 
   it("should ignore a superseded response so it cannot overwrite the current token's rows", async () => {
-    let resolveFirst: (value: {
-      agents: { agent_id: string; agent_name: string; litellm_params: { model: string }; spend: number; keys: [] }[];
-    }) => void = () => {};
+    let resolveFirst: (value: { agents: Agent[] }) => void = () => {};
     vi.mocked(networking.getAgentsList)
       .mockImplementationOnce(
         () =>
@@ -236,7 +267,14 @@ describe("AgentsPanel", () => {
       )
       .mockResolvedValueOnce({
         agents: [
-          { agent_id: "current", agent_name: "Current Agent", litellm_params: { model: "gpt-4" }, spend: 0, keys: [] },
+          {
+            ...refundBot,
+            agent_id: "current",
+            agent_name: "Current Agent",
+            litellm_params: { model: "gpt-4" },
+            spend: 0,
+            keys: [],
+          },
         ],
       });
 
@@ -249,7 +287,14 @@ describe("AgentsPanel", () => {
     await act(async () => {
       resolveFirst({
         agents: [
-          { agent_id: "stale", agent_name: "Superseded Agent", litellm_params: { model: "gpt-4" }, spend: 0, keys: [] },
+          {
+            ...refundBot,
+            agent_id: "stale",
+            agent_name: "Superseded Agent",
+            litellm_params: { model: "gpt-4" },
+            spend: 0,
+            keys: [],
+          },
         ],
       });
     });
@@ -260,9 +305,9 @@ describe("AgentsPanel", () => {
 
   it("should keep rows visible during a health-check refetch instead of re-showing the skeleton", async () => {
     const user = userEvent.setup();
-    const agents = [
+    const agents: Agent[] = [
       {
-        agent_id: "agent-1",
+        ...refundBot,
         agent_name: "Stable Agent",
         litellm_params: { model: "gpt-4" },
         spend: 0,
@@ -290,5 +335,140 @@ describe("AgentsPanel", () => {
     await act(async () => {
       resolveRefetch({ agents });
     });
+  });
+
+  describe("health check and the approver queue", () => {
+    const renameProposal = {
+      id: "cr-1",
+      resource_type: "agent",
+      resource_id: "agent-1",
+      made_from: 1,
+      is_create: false,
+      out_of_date: false,
+      status: "proposed" as const,
+      version: null,
+      config: { agent_name: "refund-bot-v2" },
+      team_id: "team-1",
+      created_by: "alice",
+      decided_by: null,
+      note: null,
+      created_at: "2026-12-01T10:00:00Z",
+      decided_at: null,
+    };
+
+    it("keeps calling a proposed change to an unreachable agent an update while health check is on", async () => {
+      vi.mocked(networking.getAgentsList).mockImplementation(async (_token, healthCheck) => ({
+        agents: healthCheck ? [] : [refundBot],
+      }));
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([renameProposal]);
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+      expect(await screen.findByText("Update")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("switch"));
+
+      expect(await screen.findByText("No agents yet")).toBeInTheDocument();
+      expect(screen.getByText("Update")).toBeInTheDocument();
+      expect(screen.queryByText("New agent")).not.toBeInTheDocument();
+    });
+
+    it("tells an update from a new agent once a refetch succeeds after the first load failed", async () => {
+      vi.mocked(networking.getAgentsList)
+        .mockRejectedValueOnce(new Error("agents are down"))
+        .mockResolvedValue({ agents: [refundBot] });
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([renameProposal]);
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+      expect(await screen.findByText("refund-bot-v2")).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByTestId("skeleton-row")).not.toBeInTheDocument());
+      expect(screen.queryByText("Update")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("switch"));
+
+      expect(await screen.findByText("Update")).toBeInTheDocument();
+    });
+
+    it("ignores a health check that finishes after the session changes", async () => {
+      const pending = Promise.withResolvers<{ agents: (typeof refundBot)[] }>();
+      vi.mocked(networking.getAgentsList).mockImplementation(async (token, healthCheck) => {
+        if (healthCheck) return pending.promise;
+        return { agents: token === "token-a" ? [refundBot] : [] };
+      });
+      const user = userEvent.setup();
+      const { rerender } = render(<AgentsPanel accessToken="token-a" userRole="Admin" />);
+      expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+      await user.click(screen.getByRole("switch"));
+      await waitFor(() => expect(networking.getAgentsList).toHaveBeenCalledWith("token-a", true));
+
+      rerender(<AgentsPanel accessToken="token-b" userRole="Admin" />);
+      expect(await screen.findByText("No agents yet")).toBeInTheDocument();
+      await act(async () => pending.resolve({ agents: [refundBot] }));
+
+      expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+    });
+
+    it("drops the health-checked rows of a previous token when the token changes", async () => {
+      const otherBot = { ...refundBot, agent_id: "agent-2", agent_name: "invoice-bot" };
+      vi.mocked(networking.getAgentsList).mockImplementation(async (token, healthCheck) => {
+        if (token === "token-b") return { agents: [otherBot] };
+        return { agents: healthCheck ? [] : [refundBot] };
+      });
+      const user = userEvent.setup();
+      const { rerender } = render(<AgentsPanel accessToken="token-a" userRole="Admin" />);
+      expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+      await user.click(screen.getByRole("switch"));
+      expect(await screen.findByText("No agents yet")).toBeInTheDocument();
+
+      rerender(<AgentsPanel accessToken="token-b" userRole="Admin" />);
+
+      expect(await screen.findByText("invoice-bot")).toBeInTheDocument();
+    });
+  });
+
+  it("should list the proposed agent changes for an admin when change requests are on", async () => {
+    const proposal = (id: string, name: string, createdBy: string) => ({
+      id,
+      resource_type: "agent",
+      resource_id: `agent-${id}`,
+      made_from: 0,
+      is_create: true,
+      out_of_date: false,
+      status: "proposed" as const,
+      version: null,
+      config: { agent_name: name },
+      team_id: "team-1",
+      created_by: createdBy,
+      decided_by: null,
+      note: null,
+      created_at: "2026-12-01T10:00:00Z",
+      decided_at: null,
+    });
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([
+      proposal("one", "refund-bot", "alice"),
+      proposal("two", "invoice-bot", "bob"),
+    ]);
+
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    expect(await screen.findByText("Proposed agent changes")).toBeInTheDocument();
+    expect(screen.getByText("refund-bot")).toBeInTheDocument();
+    expect(screen.getByText("invoice-bot")).toBeInTheDocument();
+    expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", "proposed");
+  });
+
+  it("should render no change-request controls when the proxy answers 404", async () => {
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    await waitFor(() => {
+      expect(networking.listChangeRequestsCall).toHaveBeenCalled();
+    });
+    expect(screen.queryByText("Proposed agent changes")).not.toBeInTheDocument();
+  });
+
+  it("should not ask for change requests on behalf of a view-only user", () => {
+    render(<AgentsPanel accessToken="test-token" userRole="Internal Viewer" />);
+
+    expect(networking.listChangeRequestsCall).not.toHaveBeenCalled();
   });
 });

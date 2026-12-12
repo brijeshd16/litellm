@@ -45,6 +45,8 @@ class Proposal(BaseModel):
     status: ProposalStatus
     version: int | None
     config: SnapshotConfig | None
+    live_config: SnapshotConfig | None = None
+    hidden_changes: tuple[str, ...] = ()
     team_id: str | None
     created_by: str
     decided_by: str | None

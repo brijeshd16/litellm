@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, TypeAlias, cast  # noqa: TID251  # a card validated as AgentCard loses its merged keys
 
 from fastapi import HTTPException
@@ -68,6 +68,14 @@ class AgentResource:
             return Refusal(status_code=400, detail=f"Agent {agent_id} is defined in config.yaml; change it there")
         live: Final = None if row is None else agent_version(row)
         return live or Refusal(status_code=404, detail=f"Agent with ID {agent_id} not found")
+
+    async def review_versions(self, agent_ids: Sequence[str]) -> Mapping[str, Version]:
+        rows: Final = await agents_table(self._prisma_client, use_writer=True).find_many(
+            # bounded-ok: the review queue contains at most one page of 100 proposals.
+            where={"agent_id": {"in": agent_ids}},
+            include=AGENT_INCLUDE,
+        )
+        return {row.agent_id: live for row in rows if (live := agent_version(row)) is not None}
 
     async def validate(
         self, agent_id: str, live: Version | None, change: Mapping[str, JsonValue], request_base_url: str

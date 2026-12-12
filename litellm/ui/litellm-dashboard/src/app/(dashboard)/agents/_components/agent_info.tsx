@@ -56,6 +56,7 @@ import { useResetDetailState } from "@/hooks/useUrlTab";
 interface AgentInfoViewProps {
   agentId: string;
   onClose: () => void;
+  onUpdated?: () => void;
   accessToken: string | null;
   isAdmin: boolean;
 }
@@ -80,7 +81,7 @@ const DetailItem: React.FC<{ label: React.ReactNode; children: React.ReactNode }
   </>
 );
 
-const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessToken, isAdmin }) => {
+const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, onUpdated, accessToken, isAdmin }) => {
   const { t, i18n: locale } = useTranslation();
   const resetDetailState = useResetDetailState();
   const [agent, setAgent] = useState<Agent | null>(null);
@@ -245,6 +246,7 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
         return;
       }
       await patchAgentCall(accessToken, agentId, payload);
+      onUpdated?.();
       toast.success(t("agents.info.toasts.updated"));
       setIsEditing(false);
       fetchAgentInfo();

@@ -591,6 +591,45 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changeRequests": {
+      "queue": {
+        "title": "Proposed agent changes",
+        "description": "Changes from team members that wait for an admin to review.",
+        "empty": "No proposed changes."
+      },
+      "columns": {
+        "agent": "Agent",
+        "change": "Change",
+        "proposedBy": "Proposed by",
+        "proposedAt": "Proposed",
+        "actions": "Actions"
+      },
+      "kind": {
+        "create": "New agent",
+        "update": "Update",
+        "delete": "Delete"
+      },
+      "outOfDate": "Out of date",
+      "review": "Review {{name}}",
+      "reviewShort": "Review",
+      "hide": "Hide",
+      "diff": {
+        "live": "Live",
+        "proposed": "Proposed",
+        "none": "(none)",
+        "noChanges": "No visible differences. Hidden or omitted fields cannot be compared.",
+        "changed": {
+          "static_headers": "Static headers changed. Values are hidden.",
+          "extra_headers": "Extra headers changed. Values are hidden.",
+          "identity": "Identity settings changed. Values are hidden.",
+          "kill_switch": "Kill switch settings changed. Values are hidden.",
+          "object_permission": "Permissions changed. Values are hidden."
+        },
+        "unavailable": "Live agent unavailable",
+        "deleteNotice": "This proposal deletes the agent.",
+        "hidden": "The proxy hides secret values, so they cannot be compared with the live agent."
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",

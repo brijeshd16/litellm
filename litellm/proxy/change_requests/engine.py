@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.change_requests.agent_config import NEW_AGENT_CONFIG, hidden_agent_changes
 from litellm.proxy.change_requests.types import (
     Proposal,
     ProposalStatus,
@@ -34,6 +35,8 @@ _VIEW_ONLY_ROLES: Final = frozenset((LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, L
 
 class GovernedResource(Protocol):
     async def read(self, caller: UserAPIKeyAuth, resource_id: str, /) -> Version | Refusal: ...
+
+    async def review_versions(self, resource_ids: Sequence[str], /) -> Mapping[str, Version]: ...
 
     async def validate(
         self, resource_id: str, live: Version | None, change: Mapping[str, JsonValue], request_base_url: str, /
@@ -274,7 +277,36 @@ class ChangeRequests:
     ) -> Sequence[Proposal]:
         author: Final = None if user_api_key_has_admin_view(caller) else caller.user_id or ""
         rows: Final = await self._proposal_rows(status=status, author=author)
-        return await self._shown(caller, rows, request_base_url)
+        shown: Final = await self._shown(caller, rows, request_base_url)
+        if status != "proposed" or not user_api_key_has_admin_view(caller):
+            return shown
+        # The worker serving the dashboard's agent list can still have the previous version.
+        ids: Final = tuple({item.resource_id for item in shown if item.resource_type == "agent" and not item.is_create})
+        resource: Final = self._resources["agent"]
+        current: Final[Mapping[str, Version]] = await resource.review_versions(ids) if ids else {}
+        is_admin: Final = caller.user_role == LitellmUserRoles.PROXY_ADMIN
+
+        def review(item: Proposal, row: "VersionRow") -> Proposal:
+            if item.resource_type != "agent":
+                return item
+            proposed: Final = None if row.config is None else _JSON_OBJECT.validate_python(row.config)
+            if item.is_create and proposed is not None:
+                return item.model_copy(update={"hidden_changes": hidden_agent_changes(proposed, NEW_AGENT_CONFIG)})
+            live: Final = current.get(item.resource_id)
+            if live is None:
+                return item
+            config: Final = resource.redact(
+                item.resource_id, live.config, is_admin=is_admin, request_base_url=request_base_url
+            )
+            return item.model_copy(
+                update={
+                    "live_config": config or None,
+                    "hidden_changes": hidden_agent_changes(proposed, live.config) if proposed is not None else (),
+                    "out_of_date": item.out_of_date or live.number != item.made_from,
+                }
+            )
+
+        return tuple(review(item, row) for item, row in zip(shown, rows, strict=True))
 
     async def _decidable(self, caller: UserAPIKeyAuth, proposal_id: str) -> "VersionRow | Refusal":
         if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
