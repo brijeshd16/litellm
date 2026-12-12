@@ -11,8 +11,15 @@ from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal, SnapshotConfig
-from litellm.proxy.change_requests.versions import Version
+from litellm.proxy.change_requests.types import (
+    Proposal,
+    ProposalStatus,
+    ProposeRequest,
+    Refusal,
+    SnapshotConfig,
+    ToDeploy,
+)
+from litellm.proxy.change_requests.versions import DeployFailed, Version
 from litellm.proxy.management.teams.authz import is_team_member
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import ResourceVersionRepository
@@ -31,6 +38,10 @@ class GovernedResource(Protocol):
     async def validate(
         self, resource_id: str, live: Version | None, change: Mapping[str, JsonValue], request_base_url: str, /
     ) -> SnapshotConfig | Refusal: ...
+
+    async def deploy(self, by: str, change: ToDeploy, /) -> SnapshotConfig | Refusal | None:
+        """Return the written snapshot, or None for a delete."""
+        ...
 
     def redact(
         self, resource_id: str, config: SnapshotConfig, /, *, is_admin: bool, request_base_url: str
@@ -202,14 +213,43 @@ class ChangeRequests:
     async def reject(
         self, caller: UserAPIKeyAuth, proposal_id: str, note: str | None, request_base_url: str
     ) -> Proposal | Refusal:
-        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
-            return Refusal(status_code=403, detail="Only a proxy admin can decide a change request")
-        row: Final = await self._proposal_row(proposal_id)
-        if row is None:
-            return _not_found(proposal_id)
-        if row.created_by == caller.user_id:
-            return Refusal(status_code=403, detail="A change request is decided by someone other than its proposer")
+        row: Final = await self._decidable(caller, proposal_id)
+        if isinstance(row, Refusal):
+            return row
         return await self._decide(caller, row, "rejected", note, request_base_url)
+
+    @_refuse_when_busy
+    async def deploy(
+        self, caller: UserAPIKeyAuth, proposal_id: str, request_base_url: str, note: str | None = None
+    ) -> Proposal | Refusal:
+        row: Final = await self._decidable(caller, proposal_id)
+        if isinstance(row, Refusal):
+            return row
+        if row.status != "proposed":
+            return Refusal(status_code=409, detail=f"Change request {row.id} is already decided")
+        if note is not None and _INVALID_TEXT.search(note):
+            return _INVALID_NOTE
+        config: Final = None if row.config is None else _JSON_OBJECT.validate_python(row.config)
+        by: Final = caller.user_id or "unknown"
+        change: Final = ToDeploy(row.id, row.resource_id, config, row.team_id, row.is_create, note, _decision_time())
+        try:
+            written: Final = await _write(self._resources[row.resource_type].deploy(by, change))
+        except DeployFailed as failed:
+            return Refusal(status_code=failed.status_code, detail=str(failed))
+        if isinstance(written, Refusal):
+            return written
+        # The guarded write only lands the next version. A read after commit can fail independently.
+        deployed: Final = row.model_copy(
+            update={
+                "status": "deployed",
+                "version": row.made_from + 1,
+                "config": written,
+                "decided_by": by,
+                "decided_at": change.decided_at,
+                "note": row.note if note is None else note,
+            }
+        )
+        return self._proposal(caller, deployed, False, request_base_url)
 
     @_refuse_when_busy
     async def get(self, caller: UserAPIKeyAuth, proposal_id: str, request_base_url: str) -> Proposal | Refusal:
@@ -235,6 +275,16 @@ class ChangeRequests:
         author: Final = None if user_api_key_has_admin_view(caller) else caller.user_id or ""
         rows: Final = await self._proposal_rows(status=status, author=author)
         return await self._shown(caller, rows, request_base_url)
+
+    async def _decidable(self, caller: UserAPIKeyAuth, proposal_id: str) -> "VersionRow | Refusal":
+        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+            return Refusal(status_code=403, detail="Only a proxy admin can decide a change request")
+        row: Final = await self._proposal_row(proposal_id)
+        if row is None:
+            return _not_found(proposal_id)
+        if row.created_by == caller.user_id:
+            return Refusal(status_code=403, detail="A change request is decided by someone other than its proposer")
+        return row
 
     async def _proposal_row(self, proposal_id: str) -> "VersionRow | None":
         if _INVALID_TEXT.search(proposal_id):
@@ -273,13 +323,10 @@ class ChangeRequests:
         note: str | None,
         request_base_url: str,
     ) -> Proposal | Refusal:
-        now: Final = datetime.now(timezone.utc)
-        # The column keeps milliseconds, so the response matches a later read.
-        decided_at: Final = now.replace(microsecond=now.microsecond // 1000 * 1000)
         updated: Final = {
             "status": status,
             "decided_by": caller.user_id or "unknown",
-            "decided_at": decided_at,
+            "decided_at": _decision_time(),
             "note": note,
         }
         if note is not None and _INVALID_TEXT.search(note):
@@ -349,6 +396,12 @@ class ChangeRequests:
             (group["resource_type"], group["resource_id"]): group["_max"]["version"] or 0
             for group in _VERSION_GROUPS.validate_python(deployed)
         }
+
+
+def _decision_time() -> datetime:
+    # The column keeps milliseconds, so the response matches a later read.
+    now: Final = datetime.now(timezone.utc)
+    return now.replace(microsecond=now.microsecond // 1000 * 1000)
 
 
 def _not_found(proposal_id: str) -> Refusal:

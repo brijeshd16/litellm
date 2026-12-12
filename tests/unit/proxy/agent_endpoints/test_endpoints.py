@@ -129,8 +129,7 @@ def test_update_agent_success(mock_prisma_client, mock_user_api_key_auth, monkey
 
     mock_registry = MagicMock()
     mock_registry.update_agent_in_db = AsyncMock(return_value=_sample_agent_response(agent_id="agent-123"))
-    mock_registry.deregister_agent = MagicMock()
-    mock_registry.register_agent = MagicMock()
+    mock_registry.publish_write = AsyncMock()
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", mock_registry)
 
     response = client.put(
@@ -618,13 +617,14 @@ class TestAgentRBACProxyAdmin:
     def _setup(self, monkeypatch):
         self.admin_client = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
         self.mock_registry = MagicMock()
+        self.mock_registry.has_config_agent_name.return_value = False
+        self.mock_registry.publish_write = AsyncMock()
         monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", self.mock_registry)
 
     def test_should_allow_admin_to_create_agent(self, monkeypatch):
         with patch("litellm.proxy.proxy_server.prisma_client"):
             self.mock_registry.get_agent_by_name = MagicMock(return_value=None)
             self.mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
-            self.mock_registry.register_agent = MagicMock()
             resp = self.admin_client.post(
                 "/v1/agents",
                 json=_sample_agent_config(),
@@ -657,7 +657,6 @@ class TestAgentRBACProxyAdmin:
         with patch("litellm.proxy.proxy_server.prisma_client"):
             self.mock_registry.get_agent_by_name = MagicMock(return_value=None)
             self.mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
-            self.mock_registry.register_agent = MagicMock()
 
             self.admin_client.post(
                 "/v1/agents",
@@ -696,7 +695,6 @@ class TestAgentRBACProxyAdmin:
                     },
                 )
             )
-            self.mock_registry.register_agent = MagicMock()
 
             resp = self.admin_client.post(
                 "/v1/agents",
@@ -735,8 +733,6 @@ class TestAgentRBACProxyAdmin:
                     litellm_params={"aws_secret_access_key": SENTINEL_AGENT_API_KEY},
                 )
             )
-            self.mock_registry.deregister_agent = MagicMock()
-            self.mock_registry.register_agent = MagicMock()
 
             resp = self.admin_client.put(
                 "/v1/agents/agent-123",
@@ -770,8 +766,6 @@ class TestAgentRBACProxyAdmin:
                     litellm_params={"aws_secret_access_key": SENTINEL_AGENT_API_KEY},
                 )
             )
-            self.mock_registry.deregister_agent = MagicMock()
-            self.mock_registry.register_agent = MagicMock()
 
             resp = self.admin_client.patch(
                 "/v1/agents/agent-123",
@@ -792,7 +786,7 @@ class TestAgentRBACProxyAdmin:
         with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
             mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
             self.mock_registry.delete_agent_from_db = AsyncMock()
-            self.mock_registry.deregister_agent = MagicMock()
+            self.mock_registry.publish_deletion = AsyncMock()
             resp = self.admin_client.delete("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
             assert resp.status_code == 200
 
@@ -805,6 +799,8 @@ class TestAgentProtocolVersionValidation:
     def _setup(self, monkeypatch):
         self.admin_client = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
         self.mock_registry = MagicMock()
+        self.mock_registry.has_config_agent_name.return_value = False
+        self.mock_registry.publish_write = AsyncMock()
         monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", self.mock_registry)
 
     def _create_agent_with_protocol_version(self, protocol_version: str):
@@ -813,7 +809,6 @@ class TestAgentProtocolVersionValidation:
         with patch("litellm.proxy.proxy_server.prisma_client"):
             self.mock_registry.get_agent_by_name = MagicMock(return_value=None)
             self.mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
-            self.mock_registry.register_agent = MagicMock()
             return self.admin_client.post(
                 "/v1/agents",
                 json=config,

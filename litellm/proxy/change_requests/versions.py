@@ -14,8 +14,16 @@ class Version(NamedTuple):
     at: datetime
 
 
+class DeployFailed(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+
+
 class _VersionTable(Protocol):
     async def create(self, data: Mapping[str, object]) -> object: ...
+
+    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
 
     async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int: ...
 
@@ -43,19 +51,72 @@ async def record_version(
     before: Version | None,
     after: Version | None,
     by: str,
+    proposal_id: str | None = None,
+    note: str | None = None,
+    decided_at: datetime | None = None,
 ) -> None:
     """Record a write as its next deployed version in the writer's transaction; `after` is None on a delete.
 
     A resource still at version 0 first gets version 0, credited to whoever last wrote it before versions began.
+    With a proposal_id the proposal becomes that version instead of a new row, and raises DeployFailed unless it is
+    still proposed and was made from the version just before this write.
     """
     if before is not None and before.number == 0:
         baseline: Final = _deployed(resource_type, resource_id, before.number, before.config, before.by, before.at)
         await _insert(tx, baseline, baseline=True)
-    now: Final = datetime.now(timezone.utc)
+    now: Final = decided_at or datetime.now(timezone.utc)
     if after is not None:
-        await _insert(tx, _deployed(resource_type, resource_id, after.number, after.config, by, now))
+        await _land(tx, _deployed(resource_type, resource_id, after.number, after.config, by, now), proposal_id, note)
     elif before is not None:
-        await _insert(tx, _deployed(resource_type, resource_id, before.number + 1, None, by, now))
+        await _land(tx, _deployed(resource_type, resource_id, before.number + 1, None, by, now), proposal_id, note)
+
+
+async def _land(
+    tx: VersionTransaction, deployed: Mapping[str, object], proposal_id: str | None, note: str | None
+) -> None:
+    if proposal_id is None:
+        await _insert(tx, deployed)
+        return
+    landed: Final = await _update_proposal(tx, deployed, proposal_id, note)
+    if landed == 0:
+        raise DeployFailed(409, f"Change request {proposal_id} is out of date or already decided")
+
+
+async def _update_proposal(
+    tx: VersionTransaction, deployed: Mapping[str, object], proposal_id: str, note: str | None
+) -> int:
+    from prisma.errors import DataError
+
+    try:
+        return await tx.litellm_resourceversion.update_many(
+            where={"id": proposal_id, "status": "proposed", "made_from": deployed["made_from"]},
+            data={
+                **{
+                    key: deployed[key]
+                    for key in ("status", "version", "decided_by", "decided_at", "config")
+                    if key in deployed
+                },
+                **({"note": note} if note is not None else {}),
+            },
+        )
+    except DataError as exc:
+        if "recursion limit exceeded" not in str(exc) or "config" not in deployed:
+            raise
+        # Let Postgres parse deep snapshots under the same decision and version guard.
+        return await tx.execute_raw(
+            """UPDATE "LiteLLM_ResourceVersion"
+               SET status = 'deployed', version = $1, decided_by = $2,
+                   decided_at = $3::timestamptz AT TIME ZONE 'UTC', config = $4::text::jsonb,
+                   note = COALESCE($5::text, note)
+               WHERE id = $6 AND status = 'proposed' AND made_from = $7""",
+            deployed["version"],
+            deployed["decided_by"],
+            deployed["decided_at"],
+            deployed["config"],
+            note,
+            proposal_id,
+            deployed["made_from"],
+        )
 
 
 async def _insert(tx: VersionTransaction, row: Mapping[str, object], *, baseline: bool = False) -> None:

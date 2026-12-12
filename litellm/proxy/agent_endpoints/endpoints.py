@@ -40,6 +40,7 @@ from litellm.proxy.a2a.agent_card import (
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentAlreadyDeleted,
     AgentIdWhere,
+    check_create_name,
     parse_agent_kill_switch,
     parse_agent_litellm_params,
     redact_sensitive_agent_litellm_params,
@@ -704,13 +705,8 @@ async def create_agent(
         _validate_managed_identity_request(request)
         reject_legacy_identity(request.get("litellm_params"))
 
-        # check for naming conflicts
-        existing_agent: Final = AGENT_REGISTRY.get_agent_by_name(agent_name=request.get("agent_name"))
-        if existing_agent is not None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Agent with name {request.get('agent_name')} already exists",
-            )
+        agent_name: Final = request["agent_name"]
+        existing_agent: Final = await check_create_name(AGENT_REGISTRY, prisma_client, agent_name)
 
         # Apply the LiteLLM-fronting merge only when the admin actually
         # provided an agent card. Plain chat/LLM agents register without
@@ -739,12 +735,11 @@ async def create_agent(
             agent_id=new_agent_id,
         )
 
-        agent_name: Final = result.agent_name
         agent_id: Final = result.agent_id
 
         # Also register in memory
         try:
-            AGENT_REGISTRY.register_agent(agent_config=result)
+            await AGENT_REGISTRY.publish_write(existing_agent, result, prisma_client)
             verbose_proxy_logger.info("Successfully registered agent '%s' (ID: %s) in memory", agent_name, agent_id)
         except Exception as reg_error:
             verbose_proxy_logger.warning(
@@ -932,6 +927,7 @@ async def update_agent(
             )
             agent_to_update = {**request, "agent_card_params": merged_card}
 
+        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id)
         result: Final = await AGENT_REGISTRY.update_agent_in_db(
             agent_id=agent_id,
             agent=agent_to_update,
@@ -939,10 +935,7 @@ async def update_agent(
             updated_by=updated_by,
         )
 
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
+        await AGENT_REGISTRY.publish_write(cached, result, prisma_client)
 
         verbose_proxy_logger.info(
             "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
@@ -1044,6 +1037,7 @@ async def patch_agent(
             )
             patch_payload = {**request, "agent_card_params": merged_card}
 
+        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id)
         result: Final = await AGENT_REGISTRY.patch_agent_in_db(
             agent_id=agent_id,
             agent=patch_payload,
@@ -1051,10 +1045,7 @@ async def patch_agent(
             updated_by=updated_by,
         )
 
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
+        await AGENT_REGISTRY.publish_write(cached, result, prisma_client)
 
         verbose_proxy_logger.info(
             "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
@@ -1123,7 +1114,7 @@ async def delete_agent(
                 agent_id=agent_id, prisma_client=prisma_client, deleted_by=user_api_key_dict.user_id or "unknown"
             )
 
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
+        await AGENT_REGISTRY.publish_deletion(agent_id)
 
         return {"message": f"Agent {agent_id} deleted successfully"}
     except HTTPException:
